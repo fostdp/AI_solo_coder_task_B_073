@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>核电站主泵状态监测与智能故障诊断系统</title>
+<script type="importmap">
+{
+    "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+}
+</script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+:root{--bg:#0a0e1a;--panel:#111827;--border:#1e3a5f;--accent:#00d4ff;--warn:#f59e0b;--danger:#ef4444;--success:#10b981;--text:#e2e8f0;--text-dim:#64748b}
+body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--text);overflow:hidden;height:100vh}
+.header{display:flex;align-items:center;justify-content:space-between;padding:8px 20px;background:linear-gradient(135deg,#0f172a 0%,#1e293b 100%);border-bottom:1px solid var(--border);height:48px}
+.header h1{font-size:16px;font-weight:600;background:linear-gradient(90deg,var(--accent),#818cf8);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
+.header-right{display:flex;gap:16px;align-items:center}
+.status-dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:6px}
+.status-dot.online{background:var(--success);box-shadow:0 0 8px var(--success)}
+.status-dot.offline{background:var(--danger)}
+.main-layout{display:grid;grid-template-columns:260px 1fr 320px;grid-template-rows:1fr;height:calc(100vh - 48px)}
+.left-panel{background:var(--panel);border-right:1px solid var(--border);overflow-y:auto;padding:12px}
+.pump-card{background:linear-gradient(135deg,#1a2332,#0f1729);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:8px;cursor:pointer;transition:all .2s}
+.pump-card:hover{border-color:var(--accent);box-shadow:0 0 12px rgba(0,212,255,.15)}
+.pump-card.active{border-color:var(--accent);box-shadow:0 0 16px rgba(0,212,255,.25)}
+.pump-card-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+.pump-name{font-size:14px;font-weight:600}
+.pump-status{font-size:11px;padding:2px 8px;border-radius:10px;font-weight:500}
+.pump-status.normal{background:rgba(16,185,129,.2);color:var(--success)}
+.pump-status.warning{background:rgba(245,158,11,.2);color:var(--warn)}
+.pump-status.critical{background:rgba(239,68,68,.2);color:var(--danger)}
+.pump-status.degraded{background:rgba(251,191,36,.2);color:#fbbf24}
+.pump-status.unknown{background:rgba(100,116,139,.2);color:var(--text-dim)}
+.pump-metrics{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.metric{font-size:11px}
+.metric-label{color:var(--text-dim);margin-right:4px}
+.metric-value{font-weight:600}
+.health-bar{height:4px;background:#1e293b;border-radius:2px;margin-top:8px;overflow:hidden}
+.health-fill{height:100%;border-radius:2px;transition:width .5s}
+.rul-bar{height:4px;background:#1e293b;border-radius:2px;margin-top:4px;overflow:hidden}
+.rul-fill{height:100%;border-radius:2px;transition:width .5s}
+.center-panel{position:relative;overflow:hidden}
+#three-container{width:100%;height:100%}
+.pump-selector{position:absolute;top:12px;left:50%;transform:translateX(-50%);display:flex;gap:8px;z-index:10}
+.pump-btn{padding:6px 16px;border:1px solid var(--border);background:rgba(17,24,39,.9);color:var(--text);border-radius:6px;cursor:pointer;font-size:12px;transition:all .2s}
+.pump-btn:hover{border-color:var(--accent)}
+.pump-btn.active{background:rgba(0,212,255,.15);border-color:var(--accent);color:var(--accent)}
+.right-panel{background:var(--panel);border-left:1px solid var(--border);overflow-y:auto;padding:12px}
+.panel-title{font-size:13px;font-weight:600;margin-bottom:10px;padding-bottom:6px;border-bottom:1px solid var(--border);color:var(--accent)}
+.diagnosis-card{background:#0f1729;border:1px solid var(--border);border-radius:6px;padding:10px;margin-bottom:8px}
+.diag-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
+.fault-badge{padding:2px 8px;border-radius:10px;font-size:11px;font-weight:500}
+.fault-badge.normal{background:rgba(16,185,129,.2);color:var(--success)}
+.fault-badge.inner_race,.fault-badge.outer_race,.fault-badge.rolling_element{background:rgba(239,68,68,.2);color:var(--danger)}
+.fault-badge.seal_failure{background:rgba(245,158,11,.2);color:var(--warn)}
+.confidence-bar{height:4px;background:#1e293b;border-radius:2px;margin-top:4px;overflow:hidden}
+.confidence-fill{height:100%;background:var(--accent);border-radius:2px;transition:width .5s}
+.alert-list{max-height:300px;overflow-y:auto}
+.alert-item{background:#0f1729;border-radius:6px;padding:8px;margin-bottom:6px;border-left:3px solid var(--warn)}
+.alert-item.level2{border-left-color:var(--danger)}
+.alert-time{font-size:10px;color:var(--text-dim)}
+.alert-msg{font-size:12px;margin-top:2px}
+.alert-ack-btn{font-size:10px;padding:2px 8px;border:1px solid var(--border);background:transparent;color:var(--text-dim);border-radius:3px;cursor:pointer;margin-top:4px}
+.alert-ack-btn:hover{border-color:var(--accent);color:var(--accent)}
+.maintenance-item{background:#0f1729;border-radius:6px;padding:8px;margin-bottom:6px;border-left:3px solid #818cf8}
+.sensor-detail-panel{position:fixed;right:-400px;top:48px;width:400px;height:calc(100vh - 48px);background:var(--panel);border-left:1px solid var(--border);z-index:100;transition:right .3s;padding:16px;overflow-y:auto}
+.sensor-detail-panel.open{right:320px}
+.sensor-detail-close{position:absolute;top:8px;right:8px;background:none;border:none;color:var(--text-dim);font-size:18px;cursor:pointer}
+.sensor-detail-close:hover{color:var(--text)}
+.sensor-info{margin-bottom:16px}
+.sensor-info h3{font-size:14px;margin-bottom:8px;color:var(--accent)}
+.sensor-info-grid{display:grid;grid-template-columns:1fr 1fr;gap:4px;font-size:12px}
+.chart-container{background:#0f1729;border-radius:6px;padding:8px;margin-bottom:12px}
+.chart-container h4{font-size:11px;color:var(--text-dim);margin-bottom:6px}
+canvas.chart{width:100%;height:150px}
+.legend{display:flex;gap:12px;font-size:10px;margin-top:4px}
+.legend-item{display:flex;align-items:center;gap:4px}
+.legend-dot{width:8px;height:8px;border-radius:50%}
+.notification-toast{position:fixed;top:56px;right:20px;z-index:200;min-width:300px}
+.toast{padding:12px 16px;border-radius:8px;margin-bottom:8px;animation:slideIn .3s;font-size:13px;box-shadow:0 4px 20px rgba(0,0,0,.4)}
+.toast.level1{background:rgba(245,158,11,.15);border:1px solid var(--warn)}
+.toast.level2{background:rgba(239,68,68,.15);border:1px solid var(--danger)}
+@keyframes slideIn{from{transform:translateX(100%);opacity:0}to{transform:translateX(0);opacity:1}}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.3}}
+.blink{animation:blink 1s infinite}
+.section-sep{margin:12px 0;border-top:1px solid var(--border)}
+</style>
+</head>
+<body>
+<div class="header">
+    <h1>核电站主泵状态监测与智能故障诊断系统</h1>
+    <div class="header-right">
+        <span><span class="status-dot online" id="ws-status"></span>WebSocket</span>
+        <span id="clock" style="font-size:12px;color:var(--text-dim)"></span>
+    </div>
+</div>
+<div class="main-layout">
+    <div class="left-panel" id="left-panel"></div>
+    <div class="center-panel">
+        <div class="pump-selector" id="pump-selector"></div>
+        <div id="three-container"></div>
+    </div>
+    <div class="right-panel">
+        <div class="panel-title">故障诊断</div>
+        <div id="diagnosis-panel"></div>
+        <div class="section-sep"></div>
+        <div class="panel-title">退化趋势预测</div>
+        <div id="prediction-panel"></div>
+        <div class="section-sep"></div>
+        <div class="panel-title">实时告警</div>
+        <div class="alert-list" id="alert-panel"></div>
+        <div class="section-sep"></div>
+        <div class="panel-title">维修工单</div>
+        <div id="maintenance-panel"></div>
+    </div>
+</div>
+<div class="sensor-detail-panel" id="sensor-detail">
+    <button class="sensor-detail-close" onclick="closeSensorDetail()">&times;</button>
+    <div class="sensor-info" id="sensor-info"></div>
+    <div class="chart-container"><h4>近1小时趋势曲线</h4><canvas class="chart" id="trend-chart"></canvas></div>
+    <div class="chart-container"><h4>频谱分析</h4><canvas class="chart" id="spectrum-chart"></canvas></div>
+    <div class="chart-container"><h4>包络谱</h4><canvas class="chart" id="envelope-chart"></canvas></div>
+</div>
+<div class="notification-toast" id="toast-container"></div>
+
+<script type="module" src="src/app.js"></script>
+</body>
+</html>
