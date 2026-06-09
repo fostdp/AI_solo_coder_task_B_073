@@ -5,6 +5,27 @@
 
 DegradationPredictor::DegradationPredictor() {}
 
+void DegradationPredictor::notify_bearing_replacement(uint8_t pump_id) {
+    auto it = history_.find(pump_id);
+    if (it == history_.end()) return;
+
+    auto& hist = it->second;
+    hist.temp_values.clear();
+    hist.vibration_rms_values.clear();
+    hist.timestamps.clear();
+    hist.smoothed_temp_rate = 0.0f;
+    hist.smoothed_vib_rate = 0.0f;
+    hist.health_index = 1.0f;
+    hist.last_rul = 365.0f;
+    hist.last_replacement_ts = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    hist.baseline_established = false;
+    hist.baseline_temp = 0.0f;
+    hist.baseline_vib = 0.0f;
+
+    std::printf("[PRED] Bearing replacement reset for pump %d: baseline cleared, RUL=365\n", pump_id);
+}
+
 float DegradationPredictor::compute_rms(const std::vector<float>& signal) {
     if (signal.empty()) return 0.0f;
     float sum = 0.0f;
@@ -50,6 +71,26 @@ PredictionResult DegradationPredictor::predict(uint8_t pump_id, const std::vecto
     float vib_rms = 0.0f;
     if (!vibration_values.empty()) {
         vib_rms = compute_rms(vibration_values);
+    }
+
+    if (hist.baseline_established && hist.baseline_vib > 0.5f) {
+        float vib_drop_ratio = vib_rms / hist.baseline_vib;
+        float temp_drop_ratio = (avg_temp > 0 && hist.baseline_temp > 30.0f)
+            ? avg_temp / hist.baseline_temp : 1.0f;
+
+        if (vib_drop_ratio < 0.5f && temp_drop_ratio < 0.85f) {
+            std::printf("[PRED] Auto-detected bearing replacement for pump %d: "
+                "vib %.2f->%.2f (ratio %.2f), temp %.1f->%.1f (ratio %.2f)\n",
+                pump_id, hist.baseline_vib, vib_rms, vib_drop_ratio,
+                hist.baseline_temp, avg_temp, temp_drop_ratio);
+            notify_bearing_replacement(pump_id);
+        }
+    }
+
+    if (!hist.baseline_established && vib_rms > 0.1f && avg_temp > 20.0f) {
+        hist.baseline_vib = vib_rms;
+        hist.baseline_temp = avg_temp;
+        hist.baseline_established = true;
     }
 
     if (temp_count > 0 && max_ts > 0) {

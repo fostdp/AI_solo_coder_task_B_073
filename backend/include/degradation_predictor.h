@@ -28,6 +28,7 @@ class DegradationPredictor {
 public:
     DegradationPredictor();
     PredictionResult predict(uint8_t pump_id, const std::vector<SensorReading>& readings);
+    void notify_bearing_replacement(uint8_t pump_id);
 
 private:
     struct PumpHistory {
@@ -40,6 +41,10 @@ private:
         float beta = 0.1f;
         float health_index = 1.0f;
         float last_rul = 365.0f;
+        int64_t last_replacement_ts = 0;
+        float baseline_temp = 0.0f;
+        float baseline_vib = 0.0f;
+        bool baseline_established = false;
     };
 
     float compute_rms(const std::vector<float>& signal);

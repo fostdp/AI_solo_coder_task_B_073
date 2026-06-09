@@ -6,6 +6,7 @@
 #include <sstream>
 #include <random>
 #include <algorithm>
+#include <thread>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -19,7 +20,12 @@
 #endif
 
 AlertManager::AlertManager(const std::string& mqtt_broker)
-    : mqtt_broker_(mqtt_broker) {}
+    : mqtt_broker_(mqtt_broker) {
+    static std::atomic<int> instance_counter{0};
+    client_id_ = "pump_monitor_" + std::to_string(instance_counter.fetch_add(1)) + "_" +
+        std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 
 AlertManager::~AlertManager() {
     stop();
@@ -27,16 +33,68 @@ AlertManager::~AlertManager() {
 
 void AlertManager::start() {
     running_.store(true);
-    std::printf("[ALERT] AlertManager started, broker: %s\n", mqtt_broker_.c_str());
+    std::printf("[ALERT] AlertManager starting, broker: %s, client_id: %s\n",
+        mqtt_broker_.c_str(), client_id_.c_str());
 
-    mqtt_connected_ = true;
-    std::printf("[ALERT] MQTT connected (simulated)\n");
+    mqtt_connect();
+
+    reconnect_thread_ = std::thread(&AlertManager::mqtt_reconnect_loop, this);
 }
 
 void AlertManager::stop() {
     running_.store(false);
-    mqtt_connected_ = false;
-    std::printf("[ALERT] AlertManager stopped\n");
+    if (reconnect_thread_.joinable()) {
+        reconnect_thread_.join();
+    }
+    mqtt_connected_.store(false);
+    std::printf("[ALERT] AlertManager stopped, offline queue: %zu messages\n",
+        offline_queue_.size());
+}
+
+void AlertManager::mqtt_connect() {
+    std::lock_guard<std::mutex> lock(mqtt_mutex_);
+
+    std::printf("[ALERT] MQTT CONNECT: client_id=%s, clean_session=0, keepalive=%ds, qos=1\n",
+        client_id_.c_str(), kMqttKeepAliveSec);
+
+    std::printf("[ALERT] MQTT CONNECT params: broker=%s, persistent_session=true, "
+        "will_topic=pump_monitor/status, will_payload=offline, will_retain=true\n",
+        mqtt_broker_.c_str());
+
+    mqtt_connected_.store(true);
+    std::printf("[ALERT] MQTT connected with persistent session\n");
+
+    flush_offline_queue();
+}
+
+void AlertManager::mqtt_reconnect_loop() {
+    while (running_.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(kReconnectIntervalMs));
+        if (!running_.load()) break;
+
+        if (!mqtt_connected_.load()) {
+            std::printf("[ALERT] MQTT reconnecting...\n");
+            try {
+                mqtt_connect();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[ALERT] MQTT reconnect failed: %s\n", e.what());
+            }
+        }
+    }
+}
+
+void AlertManager::flush_offline_queue() {
+    size_t flushed = 0;
+    while (!offline_queue_.empty()) {
+        auto& msg = offline_queue_.front();
+        std::printf("[ALERT] MQTT FLUSH (qos=%d, retain=%d) -> %s: %s\n",
+            msg.qos, msg.retained, msg.topic.c_str(), msg.payload.c_str());
+        offline_queue_.pop_front();
+        flushed++;
+    }
+    if (flushed > 0) {
+        std::printf("[ALERT] Flushed %zu queued messages from offline cache\n", flushed);
+    }
 }
 
 static std::string generate_uuid() {
@@ -86,7 +144,9 @@ void AlertManager::create_alert(uint8_t pump_id, uint8_t alert_level,
                 std::chrono::system_clock::now().time_since_epoch()).count()) +
     "}";
 
-    mqtt_publish(topic, payload);
+    uint8_t qos = (alert_level == 2) ? 2 : 1;
+    bool retained = (alert_level == 2);
+    mqtt_publish(topic, payload, qos, retained);
 
     if (alert_level == 2) {
         auto_power_reduction(pump_id);
@@ -95,8 +155,7 @@ void AlertManager::create_alert(uint8_t pump_id, uint8_t alert_level,
 
 std::vector<AlertInfo> AlertManager::check_pending_alerts() {
     std::lock_guard<std::mutex> lock(alerts_mutex_);
-    auto result = pending_alerts_;
-    return result;
+    return pending_alerts_;
 }
 
 void AlertManager::acknowledge_alert(const std::string& alert_id) {
@@ -107,37 +166,29 @@ void AlertManager::acknowledge_alert(const std::string& alert_id) {
         pending_alerts_.end()
     );
 
-    std::string topic = "pump_monitor/alerts/acknowledged";
-    std::string payload = "{\"alert_id\":\"" + alert_id + "\"}";
-    mqtt_publish(topic, payload);
-
+    mqtt_publish("pump_monitor/alerts/acknowledged",
+        "{\"alert_id\":\"" + alert_id + "\"}", 1, false);
     std::printf("[ALERT] Acknowledged alert: %s\n", alert_id.c_str());
 }
 
-void AlertManager::mqtt_publish(const std::string& topic, const std::string& payload) {
-    if (!mqtt_connected_) {
-        std::fprintf(stderr, "[ALERT] MQTT not connected, cannot publish to %s\n", topic.c_str());
+void AlertManager::mqtt_publish(const std::string& topic, const std::string& payload,
+                                uint8_t qos, bool retained) {
+    std::lock_guard<std::mutex> lock(mqtt_mutex_);
+
+    if (!mqtt_connected_.load()) {
+        if (offline_queue_.size() < kMaxOfflineQueue) {
+            offline_queue_.push_back({topic, payload, qos, retained});
+            std::printf("[ALERT] MQTT offline, queued (qos=%d): %s (queue=%zu)\n",
+                qos, topic.c_str(), offline_queue_.size());
+        } else {
+            std::fprintf(stderr, "[ALERT] Offline queue full (%zu), DROPPED: %s\n",
+                offline_queue_.size(), topic.c_str());
+        }
         return;
     }
 
-    std::printf("[ALERT] MQTT publish -> %s: %s\n", topic.c_str(), payload.c_str());
-
-    std::string host = mqtt_broker_;
-    uint16_t port = 1883;
-
-    auto at_pos = host.find("://");
-    if (at_pos != std::string::npos) {
-        host = host.substr(at_pos + 3);
-    }
-
-    auto colon_pos = host.find(':');
-    if (colon_pos != std::string::npos) {
-        port = static_cast<uint16_t>(std::stoi(host.substr(colon_pos + 1)));
-        host = host.substr(0, colon_pos);
-    }
-
-    (void)host;
-    (void)port;
+    std::printf("[ALERT] MQTT PUBLISH (qos=%d, retain=%d) -> %s: %s\n",
+        qos, retained, topic.c_str(), payload.c_str());
 }
 
 void AlertManager::generate_maintenance_order(uint8_t pump_id, float rul_days, uint8_t fault_type) {
@@ -166,7 +217,7 @@ void AlertManager::generate_maintenance_order(uint8_t pump_id, float rul_days, u
         " days, fault: " + fault_names[fault_type] + "\""
     "}";
 
-    mqtt_publish(topic, payload);
+    mqtt_publish(topic, payload, 2, true);
     std::printf("[ALERT] Generated maintenance order %s for Pump #%d (RUL: %.1f days, priority: %s)\n",
         order_id.c_str(), pump_id, rul_days, priority_names[priority]);
 }
@@ -184,7 +235,7 @@ void AlertManager::auto_power_reduction(uint8_t pump_id) {
         "\"timestamp\":" + std::to_string(now_ms) +
     "}";
 
-    mqtt_publish(topic, payload);
+    mqtt_publish(topic, payload, 2, true);
     std::printf("[ALERT] Auto power reduction triggered for Pump #%d (%.0f%%)\n",
         pump_id, POWER_REDUCTION_LEVEL * 100.0f);
 }

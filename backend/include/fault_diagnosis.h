@@ -35,6 +35,10 @@ private:
     std::vector<float> compute_fft(const std::vector<float>& signal);
     std::vector<float> compute_envelope_spectrum(const std::vector<float>& signal);
     std::vector<float> compute_order_spectrum(const std::vector<float>& signal, double rpm);
+    std::vector<float> angular_resample(const std::vector<float>& signal,
+        const std::vector<float>& rpm_profile, float fs);
+    std::vector<float> compute_order_spectrum_resampled(const std::vector<float>& angular_signal,
+        double rpm, float samples_per_rev);
     float compute_rms(const std::vector<float>& signal);
     float compute_kurtosis(const std::vector<float>& signal);
     float compute_crest_factor(const std::vector<float>& signal);

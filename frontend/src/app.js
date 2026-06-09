@@ -250,18 +250,64 @@ function buildPumpModel() {
     threeScene.add(pumpGroup);
 }
 
+let heatmapTextures = {};
+let heatmapLODGroup;
+const HEATMAP_LOD_DISTANCES = [10, 25];
+
 function addHeatmapRing(name, y, radius) {
-    const geo = new THREE.CylinderGeometry(radius + 0.05, radius + 0.05, 0.8, 32, 1, true);
-    const mat = new THREE.MeshBasicMaterial({
-        color: 0x00ff00, transparent: true, opacity: 0.2,
-        side: THREE.DoubleSide, blending: THREE.AdditiveBlending
+    if (!heatmapLODGroup) {
+        heatmapLODGroup = new THREE.Group();
+        heatmapLODGroup.userData.isLODGroup = true;
+        pumpGroup.add(heatmapLODGroup);
+    }
+
+    const texSize = 32;
+    const data = new Uint8Array(texSize * texSize * 4);
+    for (let i = 0; i < data.length; i += 4) {
+        data[i] = 0; data[i+1] = 128; data[i+2] = 0; data[i+3] = 50;
+    }
+
+    const texture = new THREE.DataTexture(data, texSize, texSize,
+        THREE.RGBAFormat, THREE.UnsignedByteType);
+    texture.generateMipmaps = false;
+    texture.minFilter = THREE.LinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.wrapS = THREE.ClampToEdgeWrapping;
+    texture.wrapT = THREE.ClampToEdgeWrapping;
+    texture.needsUpdate = true;
+    heatmapTextures[name] = texture;
+
+    const lod = new THREE.LOD();
+
+    const highGeo = new THREE.CylinderGeometry(radius + 0.05, radius + 0.05, 0.8, 32, 1, true);
+    const highMat = new THREE.MeshBasicMaterial({
+        map: texture, transparent: true, opacity: 0.25,
+        side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
+        depthWrite: false
     });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.y = y;
-    mesh.userData.isHeatmap = true;
-    mesh.userData.heatmapName = name;
-    pumpGroup.add(mesh);
-    faultHighlights[name] = mesh;
+    const highMesh = new THREE.Mesh(highGeo, highMat);
+    highMesh.position.y = y;
+    highMesh.userData.isHeatmap = true;
+    highMesh.userData.heatmapName = name;
+    highMesh.userData.lodLevel = 'high';
+    lod.addLevel(highMesh, HEATMAP_LOD_DISTANCES[0]);
+
+    const lowGeo = new THREE.CylinderGeometry(radius + 0.05, radius + 0.05, 0.8, 12, 1, true);
+    const lowMat = new THREE.MeshBasicMaterial({
+        map: texture, transparent: true, opacity: 0.2,
+        side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
+        depthWrite: false
+    });
+    const lowMesh = new THREE.Mesh(lowGeo, lowMat);
+    lowMesh.position.y = y;
+    lowMesh.userData.isHeatmap = true;
+    lowMesh.userData.heatmapName = name;
+    lowMesh.userData.lodLevel = 'low';
+    lod.addLevel(lowMesh, HEATMAP_LOD_DISTANCES[1]);
+
+    lod.position.y = y;
+    heatmapLODGroup.add(lod);
+    faultHighlights[name] = { mesh: highMesh, lod: lod, texture: texture };
 }
 
 function buildSensorMarkers() {
@@ -526,8 +572,8 @@ function updateHeatmaps() {
     };
 
     Object.entries(heatmapKeys).forEach(([hmKey, location]) => {
-        const mesh = faultHighlights[hmKey];
-        if (!mesh) return;
+        const entry = faultHighlights[hmKey];
+        if (!entry || !entry.texture) return;
 
         let maxTemp = 0;
         let maxVib = 0;
@@ -542,11 +588,22 @@ function updateHeatmaps() {
         const vibNorm = Math.min(maxVib / 8, 1);
         const intensity = Math.max(tempNorm, vibNorm);
 
-        const r = intensity;
-        const g = (1 - intensity) * 0.8;
+        const r = Math.floor(intensity * 255);
+        const g = Math.floor((1 - intensity) * 0.8 * 255);
         const b = 0;
-        mesh.material.color.setRGB(r, g, b);
-        mesh.material.opacity = 0.15 + intensity * 0.35;
+
+        const texture = entry.texture;
+        const data = texture.image.data;
+        const texSize = texture.image.width;
+        for (let i = 0; i < data.length; i += 4) {
+            data[i] = r;
+            data[i + 1] = g;
+            data[i + 2] = b;
+            data[i + 3] = Math.floor((0.15 + intensity * 0.35) * 255);
+        }
+        texture.needsUpdate = true;
+
+        entry.mesh.material.opacity = 0.15 + intensity * 0.35;
     });
 
     const diagnosis = pumpData[selectedPump]?.diagnosis;
@@ -559,12 +616,27 @@ function updateHeatmaps() {
         };
         const faultLoc = locMap[diagnosis.fault_type] || 'bearing_de';
         const hmKey = faultLoc + '_heatmap';
-        const mesh = faultHighlights[hmKey];
-        if (mesh) {
+        const entry = faultHighlights[hmKey];
+        if (entry && entry.texture) {
             const pulse = Math.sin(Date.now() * 0.006) * 0.5 + 0.5;
-            mesh.material.color.setRGB(1, pulse * 0.2, 0);
-            mesh.material.opacity = 0.4 + pulse * 0.3;
+            const data = entry.texture.image.data;
+            for (let i = 0; i < data.length; i += 4) {
+                data[i] = 255;
+                data[i + 1] = Math.floor(pulse * 51);
+                data[i + 2] = 0;
+                data[i + 3] = Math.floor((0.4 + pulse * 0.3) * 255);
+            }
+            entry.texture.needsUpdate = true;
+            entry.mesh.material.opacity = 0.4 + pulse * 0.3;
         }
+    }
+
+    if (heatmapLODGroup) {
+        heatmapLODGroup.children.forEach(lod => {
+            if (lod.isLOD) {
+                lod.update(threeCamera);
+            }
+        });
     }
 }
 

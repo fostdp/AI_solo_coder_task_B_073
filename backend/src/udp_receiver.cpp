@@ -1,11 +1,16 @@
 #include "udp_receiver.h"
+#include <cstdio>
 
 #ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
 #endif
 
-UdpReceiver::UdpReceiver(int port)
-    : port_(port) {
+UdpReceiver::UdpReceiver(int port, int worker_threads)
+    : port_(port), num_workers_(worker_threads) {
+    for (auto& entry : ring_) {
+        entry.data.resize(kBufferSize);
+        entry.valid = false;
+    }
 }
 
 UdpReceiver::~UdpReceiver() {
@@ -13,29 +18,26 @@ UdpReceiver::~UdpReceiver() {
 }
 
 void UdpReceiver::start(Callback callback) {
-    if (running_.load()) {
-        return;
-    }
+    if (running_.load()) return;
+
+    callback_ = std::move(callback);
 
 #ifdef _WIN32
     WSADATA wsa_data;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
-        return;
-    }
+    if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) return;
 #endif
 
 #ifdef _WIN32
     sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (sock_ == INVALID_SOCKET) {
-        WSACleanup();
-        return;
-    }
+    if (sock_ == INVALID_SOCKET) { WSACleanup(); return; }
 #else
     sock_ = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock_ < 0) {
-        return;
-    }
+    if (sock_ < 0) return;
 #endif
+
+    int rcvbuf = 4 * 1024 * 1024;
+    setsockopt(sock_, SOL_SOCKET, SO_RCVBUF,
+        reinterpret_cast<const char*>(&rcvbuf), sizeof(rcvbuf));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -44,48 +46,110 @@ void UdpReceiver::start(Callback callback) {
 
     if (bind(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
 #ifdef _WIN32
-        closesocket(sock_);
-        sock_ = INVALID_SOCKET;
-        WSACleanup();
+        closesocket(sock_); sock_ = INVALID_SOCKET; WSACleanup();
 #else
-        close(sock_);
-        sock_ = -1;
+        close(sock_); sock_ = -1;
 #endif
         return;
     }
 
     running_.store(true);
-    thread_ = std::thread([this, cb = std::move(callback)]() {
-        while (running_.load()) {
-            sockaddr_in src_addr{};
-            socklen_t src_addr_len = sizeof(src_addr);
+    write_pos_.store(0, std::memory_order_relaxed);
+    read_pos_.store(0, std::memory_order_relaxed);
 
-            int recv_len = recvfrom(
-                sock_,
-                reinterpret_cast<char*>(buffer_.data()),
-                static_cast<int>(kBufferSize),
-                0,
-                reinterpret_cast<sockaddr*>(&src_addr),
-                &src_addr_len
-            );
+    worker_threads_.reserve(num_workers_);
+    for (int i = 0; i < num_workers_; ++i) {
+        worker_threads_.emplace_back(&UdpReceiver::worker_loop, this, i);
+    }
 
-            if (!running_.load()) {
-                break;
-            }
+    recv_thread_ = std::thread(&UdpReceiver::receive_loop, this);
 
-            if (recv_len > 0) {
-                char src_ip[INET_ADDRSTRLEN];
-                inet_ntop(AF_INET, &src_addr.sin_addr, src_ip, sizeof(src_ip));
-                cb(buffer_.data(), static_cast<size_t>(recv_len), std::string(src_ip));
-            }
+    std::printf("[UDP] Started: port=%d, workers=%d, ring_size=%zu, rcvbuf=4MB\n",
+        port_, num_workers_, kRingSize);
+}
+
+void UdpReceiver::receive_loop() {
+    std::array<uint8_t, kBufferSize> local_buf{};
+
+    while (running_.load()) {
+        sockaddr_in src_addr{};
+        socklen_t src_addr_len = sizeof(src_addr);
+
+        int recv_len = recvfrom(
+            sock_,
+            reinterpret_cast<char*>(local_buf.data()),
+            static_cast<int>(kBufferSize),
+            0,
+            reinterpret_cast<sockaddr*>(&src_addr),
+            &src_addr_len
+        );
+
+        if (!running_.load()) break;
+        if (recv_len <= 0) continue;
+
+        size_t wp = write_pos_.load(std::memory_order_relaxed);
+        size_t rp = read_pos_.load(std::memory_order_acquire);
+        size_t available = wp - rp;
+
+        if (available >= kRingSize) {
+            total_dropped_.fetch_add(1, std::memory_order_relaxed);
+            continue;
         }
-    });
+
+        size_t slot = wp & kRingMask;
+        auto& entry = ring_[slot];
+
+        if (entry.data.size() < static_cast<size_t>(recv_len)) {
+            entry.data.resize(recv_len);
+        }
+        std::memcpy(entry.data.data(), local_buf.data(), recv_len);
+        entry.size = static_cast<size_t>(recv_len);
+
+        char src_ip[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &src_addr.sin_addr, src_ip, sizeof(src_ip));
+        entry.source = src_ip;
+
+        entry.valid = true;
+        write_pos_.store(wp + 1, std::memory_order_release);
+
+        total_received_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void UdpReceiver::worker_loop(int worker_id) {
+    std::printf("[UDP] Worker %d started\n", worker_id);
+
+    while (running_.load()) {
+        size_t rp = read_pos_.load(std::memory_order_relaxed);
+        size_t wp = write_pos_.load(std::memory_order_acquire);
+
+        if (rp >= wp) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            continue;
+        }
+
+        size_t slot = rp & kRingMask;
+        auto& entry = ring_[slot];
+
+        if (entry.valid) {
+            entry.valid = false;
+            if (callback_) {
+                callback_(entry.data.data(), entry.size, entry.source);
+            }
+            total_processed_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        read_pos_.store(rp + 1, std::memory_order_release);
+    }
+
+    std::printf("[UDP] Worker %d stopped (processed=%llu, dropped=%llu)\n",
+        worker_id,
+        (unsigned long long)total_processed_.load(),
+        (unsigned long long)total_dropped_.load());
 }
 
 void UdpReceiver::stop() {
-    if (!running_.load()) {
-        return;
-    }
+    if (!running_.load()) return;
 
     running_.store(false);
 
@@ -101,11 +165,23 @@ void UdpReceiver::stop() {
     }
 #endif
 
-    if (thread_.joinable()) {
-        thread_.join();
+    if (recv_thread_.joinable()) {
+        recv_thread_.join();
     }
+
+    for (auto& t : worker_threads_) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    worker_threads_.clear();
 
 #ifdef _WIN32
     WSACleanup();
 #endif
+
+    std::printf("[UDP] Stopped: received=%llu, processed=%llu, dropped=%llu\n",
+        (unsigned long long)total_received_.load(),
+        (unsigned long long)total_processed_.load(),
+        (unsigned long long)total_dropped_.load());
 }

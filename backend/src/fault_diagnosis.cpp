@@ -108,6 +108,83 @@ std::vector<float> FaultDiagnosis::compute_order_spectrum(const std::vector<floa
     return orders;
 }
 
+std::vector<float> FaultDiagnosis::angular_resample(const std::vector<float>& signal,
+    const std::vector<float>& rpm_profile, float fs) {
+    if (signal.empty() || rpm_profile.empty()) return signal;
+
+    size_t n = signal.size();
+    size_t n_rpm = rpm_profile.size();
+
+    std::vector<double> inst_phase(n);
+    double phase = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        size_t rpm_idx = std::min(static_cast<size_t>(i * n_rpm / n), n_rpm - 1);
+        double rpm = rpm_profile[rpm_idx];
+        double fr = rpm / 60.0;
+        double dt = 1.0 / static_cast<double>(fs);
+        phase += 2.0 * PI * fr * dt;
+        inst_phase[i] = phase;
+    }
+
+    double total_phase = inst_phase.back();
+    double total_revs = total_phase / (2.0 * PI);
+
+    static constexpr float kSamplesPerRev = 64.0f;
+    size_t n_angular = static_cast<size_t>(total_revs * kSamplesPerRev);
+    if (n_angular < 64) n_angular = 64;
+    if (n_angular > 8192) n_angular = 8192;
+
+    std::vector<float> resampled(n_angular);
+    double phase_step = total_phase / static_cast<double>(n_angular);
+
+    size_t src_idx = 0;
+    for (size_t i = 0; i < n_angular; ++i) {
+        double target_phase = static_cast<double>(i) * phase_step;
+
+        while (src_idx < n - 1 && inst_phase[src_idx + 1] < target_phase) {
+            src_idx++;
+        }
+
+        if (src_idx >= n - 1) {
+            resampled[i] = signal[n - 1];
+            continue;
+        }
+
+        double phase_diff = inst_phase[src_idx + 1] - inst_phase[src_idx];
+        if (phase_diff < 1e-10) {
+            resampled[i] = signal[src_idx];
+            continue;
+        }
+
+        double frac = (target_phase - inst_phase[src_idx]) / phase_diff;
+        frac = std::max(0.0, std::min(1.0, frac));
+
+        float y0 = signal[src_idx];
+        float y1 = signal[src_idx + 1];
+        resampled[i] = static_cast<float>(y0 + frac * (y1 - y0));
+    }
+
+    return resampled;
+}
+
+std::vector<float> FaultDiagnosis::compute_order_spectrum_resampled(
+    const std::vector<float>& angular_signal, double rpm, float samples_per_rev) {
+    auto spectrum = compute_fft(angular_signal);
+    size_t n = spectrum.size();
+    float d_order = samples_per_rev / static_cast<float>(2 * n);
+
+    std::vector<float> orders(n);
+    for (size_t i = 0; i < n; ++i) {
+        float order = static_cast<float>(i) * d_order;
+        if (order < 20.0f) {
+            orders[i] = spectrum[i];
+        } else {
+            orders[i] = 0.0f;
+        }
+    }
+    return orders;
+}
+
 float FaultDiagnosis::compute_rms(const std::vector<float>& signal) {
     if (signal.empty()) return 0.0f;
     float sum = 0.0f;
@@ -276,6 +353,7 @@ DiagnosisResult FaultDiagnosis::diagnose(uint8_t pump_id, const std::vector<Sens
     result.details = "";
 
     std::vector<float> vibration_signal;
+    std::vector<float> rpm_profile;
     float avg_temp = 0.0f;
     int temp_count = 0;
     float max_temp = 0.0f;
@@ -292,11 +370,16 @@ DiagnosisResult FaultDiagnosis::diagnose(uint8_t pump_id, const std::vector<Sens
         } else if (r.sensor_type == 4) {
             avg_speed += r.value;
             speed_count++;
+            rpm_profile.push_back(r.value);
         }
     }
 
     if (temp_count > 0) avg_temp /= temp_count;
     if (speed_count > 0) avg_speed /= speed_count;
+
+    if (rpm_profile.empty() && avg_speed > 0) {
+        rpm_profile.assign(vibration_signal.size(), avg_speed);
+    }
 
     if (vibration_signal.size() < MIN_SAMPLES) {
         result.fault_type = 0;
@@ -318,7 +401,16 @@ DiagnosisResult FaultDiagnosis::diagnose(uint8_t pump_id, const std::vector<Sens
     auto bearing = compute_bearing_freqs(avg_speed > 0 ? avg_speed : base_rpm_);
 
     auto envelope = compute_envelope_spectrum(vibration_signal);
-    auto orders = compute_order_spectrum(vibration_signal, avg_speed > 0 ? avg_speed : base_rpm_);
+
+    std::vector<float> orders;
+    if (!rpm_profile.empty()) {
+        auto angular_signal = angular_resample(vibration_signal, rpm_profile, sampling_rate_);
+        constexpr float kSamplesPerRev = 64.0f;
+        orders = compute_order_spectrum_resampled(angular_signal,
+            avg_speed > 0 ? avg_speed : base_rpm_, kSamplesPerRev);
+    } else {
+        orders = compute_order_spectrum(vibration_signal, avg_speed > 0 ? avg_speed : base_rpm_);
+    }
 
     float bpfi_energy = detect_fault_frequency(envelope, static_cast<float>(bearing.bpfi), sampling_rate_, 5.0f);
     float bpfo_energy = detect_fault_frequency(envelope, static_cast<float>(bearing.bpfo), sampling_rate_, 5.0f);

@@ -3,9 +3,12 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 #include <thread>
 #include <atomic>
 #include <array>
+#include <mutex>
+#include <condition_variable>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -21,7 +24,7 @@ class UdpReceiver {
 public:
     using Callback = std::function<void(const uint8_t*, size_t, const std::string&)>;
 
-    explicit UdpReceiver(int port);
+    explicit UdpReceiver(int port, int worker_threads = 4);
     ~UdpReceiver();
 
     UdpReceiver(const UdpReceiver&) = delete;
@@ -33,11 +36,21 @@ public:
     void stop();
 
 private:
+    struct RingEntry {
+        std::vector<uint8_t> data;
+        std::string source;
+        size_t size = 0;
+        bool valid = false;
+    };
+
     void receive_loop();
+    void worker_loop(int worker_id);
 
     int port_;
+    int num_workers_;
     std::atomic<bool> running_{false};
-    std::thread thread_;
+    std::thread recv_thread_;
+    std::vector<std::thread> worker_threads_;
 
 #ifdef _WIN32
     SOCKET sock_{INVALID_SOCKET};
@@ -46,5 +59,16 @@ private:
 #endif
 
     static constexpr size_t kBufferSize = 65536;
-    std::array<uint8_t, kBufferSize> buffer_{};
+    static constexpr size_t kRingSize = 4096;
+    static constexpr size_t kRingMask = kRingSize - 1;
+
+    std::array<RingEntry, kRingSize> ring_;
+    std::atomic<size_t> write_pos_{0};
+    std::atomic<size_t> read_pos_{0};
+
+    Callback callback_;
+
+    std::atomic<uint64_t> total_received_{0};
+    std::atomic<uint64_t> total_processed_{0};
+    std::atomic<uint64_t> total_dropped_{0};
 };
