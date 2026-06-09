@@ -1,6 +1,6 @@
 #include "fault_diagnoser.h"
 #include <nlohmann/json.hpp>
-#include <cstdio>
+#include <spdlog/spdlog.h>
 #include <cstring>
 #include <cassert>
 #include <algorithm>
@@ -8,6 +8,7 @@
 #include <complex>
 #include <cmath>
 #include <fstream>
+#include <cstdio>
 
 static constexpr float PI = 3.14159265358979323846f;
 
@@ -25,7 +26,7 @@ CNNConfig FaultDiagnoser::load_config(const std::string& path) {
     CNNConfig cfg;
 
     if (path.empty()) {
-        std::printf("[DIAG] No config file, using defaults with deterministic weights\n");
+        spdlog::get("diagnoser")->info("No config file, using defaults with deterministic weights");
         cfg.conv1_weights.resize(cfg.conv1_kernel_size);
         for (int k = 0; k < cfg.conv1_kernel_size; ++k) {
             cfg.conv1_weights[k] = 0.1f * std::sin(static_cast<float>(k) * 0.5f);
@@ -40,7 +41,7 @@ CNNConfig FaultDiagnoser::load_config(const std::string& path) {
     try {
         std::ifstream ifs(path);
         if (!ifs.is_open()) {
-            std::fprintf(stderr, "[DIAG] Cannot open config: %s, using defaults\n", path.c_str());
+            spdlog::get("diagnoser")->warn("Cannot open config: {}, using defaults", path);
             return cfg;
         }
 
@@ -123,11 +124,11 @@ CNNConfig FaultDiagnoser::load_config(const std::string& path) {
             }
         }
 
-        std::printf("[DIAG] Config loaded from %s: input=%d, conv1=%d, conv2=%d, fc1=%d, fc2=%d\n",
-            path.c_str(), cfg.input_size, cfg.conv1_kernel_size, cfg.conv2_kernel_size,
+        spdlog::get("diagnoser")->info("Config loaded from {}: input={}, conv1={}, conv2={}, fc1={}, fc2={}",
+            path, cfg.input_size, cfg.conv1_kernel_size, cfg.conv2_kernel_size,
             cfg.fc1_size, cfg.fc2_size);
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "[DIAG] Config parse error: %s, using defaults\n", e.what());
+        spdlog::get("diagnoser")->warn("Config parse error: {}, using defaults", e.what());
     }
 
     return cfg;
@@ -138,7 +139,7 @@ void FaultDiagnoser::start(int interval_ms, DiagnosisCallback callback) {
     callback_ = std::move(callback);
     running_.store(true);
     diag_thread_ = std::thread(&FaultDiagnoser::diagnosis_loop, this);
-    std::printf("[DIAG] Started with interval=%dms\n", interval_ms);
+    spdlog::get("diagnoser")->info("Started with interval={}ms", interval_ms);
 }
 
 void FaultDiagnoser::stop() {
@@ -146,7 +147,7 @@ void FaultDiagnoser::stop() {
     if (diag_thread_.joinable()) {
         diag_thread_.join();
     }
-    std::printf("[DIAG] Stopped\n");
+    spdlog::get("diagnoser")->info("Stopped");
 }
 
 void FaultDiagnoser::feed(const SensorReading& reading) {
@@ -192,7 +193,7 @@ void FaultDiagnoser::diagnosis_loop() {
                     callback_(pump_id, result);
                 }
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "[DIAG] Diagnosis error pump %d: %s\n", pump_id, e.what());
+                spdlog::get("diagnoser")->error("Diagnosis error pump {}: {}", pump_id, e.what());
             }
         }
     }

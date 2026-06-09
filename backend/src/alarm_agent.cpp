@@ -1,5 +1,5 @@
 #include "alarm_agent.h"
-#include <cstdio>
+#include <spdlog/spdlog.h>
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
@@ -7,6 +7,7 @@
 #include <random>
 #include <algorithm>
 #include <thread>
+#include <cstdio>
 
 AlarmAgent::AlarmAgent(const std::string& mqtt_broker)
     : mqtt_broker_(mqtt_broker) {
@@ -25,8 +26,7 @@ void AlarmAgent::start(AlertCallback callback) {
     running_.store(true);
     mqtt_connect();
     reconnect_thread_ = std::thread(&AlarmAgent::mqtt_reconnect_loop, this);
-    std::printf("[ALARM] Started, broker: %s, client_id: %s\n",
-        mqtt_broker_.c_str(), client_id_.c_str());
+    spdlog::get("alarm")->info("Started, broker: {}, client_id: {}", mqtt_broker_, client_id_);
 }
 
 void AlarmAgent::stop() {
@@ -35,7 +35,7 @@ void AlarmAgent::stop() {
         reconnect_thread_.join();
     }
     mqtt_connected_.store(false);
-    std::printf("[ALARM] Stopped, offline queue: %zu messages\n", offline_queue_.size());
+    spdlog::get("alarm")->info("Stopped, offline queue: {} messages", offline_queue_.size());
 }
 
 void AlarmAgent::on_diagnosis(uint8_t pump_id, const DiagnosisResult& diag) {
@@ -91,7 +91,7 @@ void AlarmAgent::acknowledge_alert(const std::string& alert_id) {
 
     mqtt_publish("pump_monitor/alerts/acknowledged",
         "{\"alert_id\":\"" + alert_id + "\"}", 1, false);
-    std::printf("[ALARM] Acknowledged alert: %s\n", alert_id.c_str());
+    spdlog::get("alarm")->info("Acknowledged alert: {}", alert_id);
 }
 
 std::string AlarmAgent::generate_uuid() {
@@ -125,8 +125,7 @@ void AlarmAgent::create_alert(uint8_t pump_id, uint8_t alert_level,
     }
 
     std::string level_str = (alert_level == 1) ? "LEVEL1_VIBRATION" : "LEVEL2_FAULT";
-    std::printf("[ALARM] Created %s alert for Pump #%d: %s\n",
-        level_str.c_str(), pump_id, message.c_str());
+    spdlog::get("alarm")->info("Created {} alert for Pump #{}: {}", level_str, pump_id, message);
 
     std::string topic = "pump_monitor/pump_" + std::to_string(pump_id) + "/alerts";
     std::string payload = "{"
@@ -162,8 +161,8 @@ void AlarmAgent::create_alert(uint8_t pump_id, uint8_t alert_level,
 
 void AlarmAgent::mqtt_connect() {
     std::lock_guard<std::mutex> lock(mqtt_mutex_);
-    std::printf("[ALARM] MQTT CONNECT: client_id=%s, clean_session=0, keepalive=%ds\n",
-        client_id_.c_str(), kMqttKeepAliveSec);
+    spdlog::get("alarm")->info("MQTT CONNECT: client_id={}, clean_session=0, keepalive={}s",
+        client_id_, kMqttKeepAliveSec);
     mqtt_connected_.store(true);
     flush_offline_queue();
 }
@@ -173,11 +172,11 @@ void AlarmAgent::mqtt_reconnect_loop() {
         std::this_thread::sleep_for(std::chrono::milliseconds(kReconnectIntervalMs));
         if (!running_.load()) break;
         if (!mqtt_connected_.load()) {
-            std::printf("[ALARM] MQTT reconnecting...\n");
+            spdlog::get("alarm")->info("MQTT reconnecting...");
             try {
                 mqtt_connect();
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "[ALARM] MQTT reconnect failed: %s\n", e.what());
+                spdlog::get("alarm")->error("MQTT reconnect failed: {}", e.what());
             }
         }
     }
@@ -187,13 +186,12 @@ void AlarmAgent::flush_offline_queue() {
     size_t flushed = 0;
     while (!offline_queue_.empty()) {
         auto& msg = offline_queue_.front();
-        std::printf("[ALARM] MQTT FLUSH (qos=%d, retain=%d) -> %s: %s\n",
-            msg.qos, msg.retained, msg.topic.c_str(), msg.payload.c_str());
+        spdlog::get("alarm")->info("MQTT FLUSH (qos={}, retain={}) -> {}: {}", msg.qos, msg.retained, msg.topic, msg.payload);
         offline_queue_.pop_front();
         flushed++;
     }
     if (flushed > 0) {
-        std::printf("[ALARM] Flushed %zu queued messages from offline cache\n", flushed);
+        spdlog::get("alarm")->info("Flushed {} queued messages from offline cache", flushed);
     }
 }
 
@@ -203,16 +201,13 @@ void AlarmAgent::mqtt_publish(const std::string& topic, const std::string& paylo
     if (!mqtt_connected_.load()) {
         if (offline_queue_.size() < kMaxOfflineQueue) {
             offline_queue_.push_back({topic, payload, qos, retained});
-            std::printf("[ALARM] MQTT offline, queued (qos=%d): %s (queue=%zu)\n",
-                qos, topic.c_str(), offline_queue_.size());
+            spdlog::get("alarm")->info("MQTT offline, queued (qos={}): {} (queue={})", qos, topic, offline_queue_.size());
         } else {
-            std::fprintf(stderr, "[ALARM] Offline queue full (%zu), DROPPED: %s\n",
-                offline_queue_.size(), topic.c_str());
+            spdlog::get("alarm")->warn("Offline queue full ({}), DROPPED: {}", offline_queue_.size(), topic);
         }
         return;
     }
-    std::printf("[ALARM] MQTT PUBLISH (qos=%d, retain=%d) -> %s: %s\n",
-        qos, retained, topic.c_str(), payload.c_str());
+    spdlog::get("alarm")->info("MQTT PUBLISH (qos={}, retain={}) -> {}: {}", qos, retained, topic, payload);
 }
 
 void AlarmAgent::auto_power_reduction(uint8_t pump_id) {
@@ -227,6 +222,5 @@ void AlarmAgent::auto_power_reduction(uint8_t pump_id) {
         "\"timestamp\":" + std::to_string(now_ms) +
     "}";
     mqtt_publish(topic, payload, 2, true);
-    std::printf("[ALARM] Auto power reduction triggered for Pump #%d (%.0f%%)\n",
-        pump_id, POWER_REDUCTION_LEVEL * 100.0f);
+    spdlog::get("alarm")->info("Auto power reduction triggered for Pump #{} ({:.0f}%)", pump_id, POWER_REDUCTION_LEVEL * 100.0f);
 }

@@ -1,10 +1,11 @@
 #include "lifetime_predictor.h"
 #include <algorithm>
 #include <numeric>
-#include <cstdio>
+#include <spdlog/spdlog.h>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 
 LifetimePredictor::LifetimePredictor() {}
 
@@ -17,7 +18,7 @@ void LifetimePredictor::start(int interval_ms, PredictionCallback callback) {
     callback_ = std::move(callback);
     running_.store(true);
     pred_thread_ = std::thread(&LifetimePredictor::prediction_loop, this);
-    std::printf("[PRED] Started with interval=%dms\n", interval_ms);
+    spdlog::get("predictor")->info("Started with interval={}ms", interval_ms);
 }
 
 void LifetimePredictor::stop() {
@@ -25,7 +26,7 @@ void LifetimePredictor::stop() {
     if (pred_thread_.joinable()) {
         pred_thread_.join();
     }
-    std::printf("[PRED] Stopped\n");
+    spdlog::get("predictor")->info("Stopped");
 }
 
 void LifetimePredictor::feed(const SensorReading& reading) {
@@ -57,7 +58,7 @@ void LifetimePredictor::notify_bearing_replacement(uint8_t pump_id) {
     hist.baseline_temp = 0.0f;
     hist.baseline_vib = 0.0f;
 
-    std::printf("[PRED] Bearing replacement reset for pump %d: baseline cleared, RUL=365\n", pump_id);
+    spdlog::get("predictor")->info("Bearing replacement reset for pump {}: baseline cleared, RUL=365", pump_id);
 }
 
 float LifetimePredictor::compute_rms(const std::vector<float>& signal) {
@@ -101,7 +102,7 @@ void LifetimePredictor::prediction_loop() {
                     callback_(pump_id, pred, order);
                 }
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "[PRED] Prediction error pump %d: %s\n", pump_id, e.what());
+                spdlog::get("predictor")->error("Prediction error pump {}: {}", pump_id, e.what());
             }
         }
     }
@@ -182,7 +183,7 @@ PredictionResult LifetimePredictor::predict(uint8_t pump_id, const std::vector<S
             ? avg_temp / hist.baseline_temp : 1.0f;
 
         if (vib_drop_ratio < 0.5f && temp_drop_ratio < 0.85f) {
-            std::printf("[PRED] Auto-detected bearing replacement for pump %d\n", pump_id);
+            spdlog::get("predictor")->info("Auto-detected bearing replacement for pump {}", pump_id);
             hist.temp_values.clear();
             hist.vibration_rms_values.clear();
             hist.timestamps.clear();

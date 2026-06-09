@@ -11,6 +11,26 @@ else()
     add_compile_options(-Wall -Wextra -pthread)
 endif()
 
+include(FetchContent)
+
+FetchContent_Declare(
+    spdlog
+    GIT_REPOSITORY https://github.com/gabime/spdlog.git
+    GIT_TAG v1.14.1
+)
+FetchContent_MakeAvailable(spdlog)
+
+FetchContent_Declare(
+    prometheus_cpp
+    GIT_REPOSITORY https://github.com/jupp0r/prometheus-cpp.git
+    GIT_TAG v1.2.4
+)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(ENABLE_PULL ON CACHE BOOL "" FORCE)
+set(ENABLE_PUSH OFF CACHE BOOL "" FORCE)
+set(ENABLE_COMPRESSION OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(prometheus_cpp)
+
 find_package(Threads REQUIRED)
 
 set(UWS_DIR "${CMAKE_SOURCE_DIR}/third_party/uWebSockets" CACHE PATH "uWebSockets path")
@@ -43,6 +63,8 @@ target_include_directories(pump_server PRIVATE ${INCLUDE_DIRS})
 
 target_link_libraries(pump_server PRIVATE
     Threads::Threads
+    spdlog::spdlog
+    prometheus-cpp::pull
 )
 
 if(WIN32)

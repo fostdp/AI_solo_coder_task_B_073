@@ -7,26 +7,18 @@ CREATE TABLE IF NOT EXISTS sensor_raw
     pump_id        UInt8,
     sensor_id      UInt16,
     sensor_type    Enum8('vibration' = 1, 'temperature' = 2, 'displacement' = 3, 'speed' = 4, 'current' = 5),
-    location       Enum16(
-        'bearing_de_inner' = 1, 'bearing_de_outer' = 2, 'bearing_de_rolling' = 3,
-        'bearing_nde_inner' = 4, 'bearing_nde_outer' = 5, 'bearing_nde_rolling' = 6,
-        'seal_primary' = 7, 'seal_secondary' = 8, 'seal_leakage' = 9,
-        'motor_stator_a' = 10, 'motor_stator_b' = 11, 'motor_stator_c' = 12,
-        'motor_rotor' = 13, 'motor_bearing_de' = 14, 'motor_bearing_nde' = 15,
-        'flywheel_hub' = 16, 'flywheel_rim' = 17, 'flywheel_shaft' = 18,
-        'casing_inlet' = 19, 'casing_outlet' = 20, 'casing_mid' = 21,
-        'impeller_front' = 22, 'impeller_back' = 23, 'shaft_mid' = 24
-    ),
+    location       LowCardinality(String),
     value          Float32,
     quality        UInt8 DEFAULT 0,
     timestamp      DateTime64(3, 'UTC'),
     received_at    DateTime64(3, 'UTC') DEFAULT now64(3)
 )
 ENGINE = MergeTree()
-PARTITION BY toYYYYMM(timestamp)
+PARTITION BY toYYYYMMDD(timestamp)
 ORDER BY (pump_id, sensor_id, timestamp)
-TTL timestamp + INTERVAL 90 DAY
-SETTINGS index_granularity = 8192;
+TTL timestamp + INTERVAL 90 DAY TO VOLUME 'default'
+SETTINGS index_granularity = 8192,
+         min_bytes_for_wide_part = '10M';
 
 CREATE TABLE IF NOT EXISTS vibration_spectrum
 (
@@ -43,9 +35,9 @@ CREATE TABLE IF NOT EXISTS vibration_spectrum
     timestamp      DateTime64(3, 'UTC')
 )
 ENGINE = MergeTree()
-PARTITION BY toYYYYMM(timestamp)
+PARTITION BY toYYYYMMDD(timestamp)
 ORDER BY (pump_id, sensor_id, timestamp)
-TTL timestamp + INTERVAL 30 DAY
+TTL timestamp + INTERVAL 30 DAY TO VOLUME 'default'
 SETTINGS index_granularity = 8192;
 
 CREATE TABLE IF NOT EXISTS fault_diagnosis
@@ -62,7 +54,7 @@ CREATE TABLE IF NOT EXISTS fault_diagnosis
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(diagnosis_time)
 ORDER BY (pump_id, diagnosis_time)
-TTL diagnosis_time + INTERVAL 180 DAY
+TTL diagnosis_time + INTERVAL 180 DAY TO VOLUME 'default'
 SETTINGS index_granularity = 8192;
 
 CREATE TABLE IF NOT EXISTS degradation_prediction
@@ -79,7 +71,7 @@ CREATE TABLE IF NOT EXISTS degradation_prediction
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(prediction_time)
 ORDER BY (pump_id, prediction_time)
-TTL prediction_time + INTERVAL 365 DAY
+TTL prediction_time + INTERVAL 365 DAY TO VOLUME 'default'
 SETTINGS index_granularity = 8192;
 
 CREATE TABLE IF NOT EXISTS alerts
@@ -97,7 +89,7 @@ CREATE TABLE IF NOT EXISTS alerts
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(alert_time)
 ORDER BY (pump_id, alert_time)
-TTL alert_time + INTERVAL 365 DAY
+TTL alert_time + INTERVAL 365 DAY TO VOLUME 'default'
 SETTINGS index_granularity = 8192;
 
 CREATE TABLE IF NOT EXISTS maintenance_orders
@@ -114,7 +106,7 @@ CREATE TABLE IF NOT EXISTS maintenance_orders
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(created_time)
 ORDER BY (pump_id, created_time)
-TTL created_time + INTERVAL 365 DAY
+TTL created_time + INTERVAL 365 DAY TO VOLUME 'default'
 SETTINGS index_granularity = 8192;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_vibration_stats
@@ -136,6 +128,7 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS mv_temperature_stats
 ENGINE = AggregatingMergeTree()
 PARTITION BY toYYYYMM(timestamp)
 ORDER BY (pump_id, sensor_id, timestamp)
+TTL timestamp + INTERVAL 90 DAY
 AS
 SELECT
     pump_id,

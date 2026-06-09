@@ -1,0 +1,6 @@
+{
+    "1": {"fault_mode": 0, "fault_severity": 0.0, "degradation_factor": 1.0},
+    "2": {"fault_mode": 1, "fault_severity": 0.5, "degradation_factor": 1.2},
+    "3": {"fault_mode": 2, "fault_severity": 0.3, "degradation_factor": 1.0},
+    "4": {"fault_mode": 0, "fault_severity": 0.0, "degradation_factor": 1.0}
+}

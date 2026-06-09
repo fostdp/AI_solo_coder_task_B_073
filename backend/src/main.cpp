@@ -17,6 +17,13 @@
 
 #include <nlohmann/json.hpp>
 #include <uWebSockets/App.h>
+#include <spdlog/spdlog.h>
+#include <spdlog/sinks/stdout_color_sinks.h>
+#include <prometheus/counter.h>
+#include <prometheus/gauge.h>
+#include <prometheus/registry.h>
+#include <prometheus/exposer.h>
+#include <prometheus/family.h>
 
 #include "common.h"
 #include "ethercat_driver.h"
@@ -38,6 +45,7 @@ static constexpr const char* DEFAULT_MQTT_BROKER = "tcp://localhost:1883";
 static constexpr int DEFAULT_DIAGNOSIS_INTERVAL_MS = 5000;
 static constexpr int DEFAULT_PREDICTION_INTERVAL_MS = 30000;
 static constexpr int DEFAULT_WS_BROADCAST_INTERVAL_MS = 200;
+static constexpr int DEFAULT_METRICS_PORT = 9090;
 static constexpr const char* DEFAULT_CONFIG_PATH = "config/model_config.json";
 
 struct AppConfig {
@@ -51,6 +59,7 @@ struct AppConfig {
     std::string mqtt_broker = DEFAULT_MQTT_BROKER;
     int diagnosis_interval_ms = DEFAULT_DIAGNOSIS_INTERVAL_MS;
     int prediction_interval_ms = DEFAULT_PREDICTION_INTERVAL_MS;
+    int metrics_port = DEFAULT_METRICS_PORT;
     std::string config_path = DEFAULT_CONFIG_PATH;
 };
 
@@ -75,6 +84,7 @@ static AppConfig parse_args(int argc, char** argv) {
     cfg.ch_password = env_or("PUMP_CH_PASSWORD", "");
     cfg.mqtt_broker = env_or("PUMP_MQTT_BROKER", DEFAULT_MQTT_BROKER);
     cfg.config_path = env_or("PUMP_CONFIG_PATH", DEFAULT_CONFIG_PATH);
+    cfg.metrics_port = env_or_int("PUMP_METRICS_PORT", DEFAULT_METRICS_PORT);
 
     for (int i = 1; i < argc; ++i) {
         std::string arg(argv[i]);
@@ -98,29 +108,32 @@ static AppConfig parse_args(int argc, char** argv) {
             cfg.diagnosis_interval_ms = std::atoi(argv[++i]);
         } else if (arg == "--prediction-interval" && i + 1 < argc) {
             cfg.prediction_interval_ms = std::atoi(argv[++i]);
+        } else if (arg == "--metrics-port" && i + 1 < argc) {
+            cfg.metrics_port = std::atoi(argv[++i]);
         } else if (arg == "--config" && i + 1 < argc) {
             cfg.config_path = argv[++i];
         } else if (arg == "--help" || arg == "-h") {
-            std::printf(
+            spdlog::info(
                 "Nuclear Pump Monitoring Server\n"
                 "Usage: pump_server [OPTIONS]\n\n"
                 "Options:\n"
-                "  -u, --udp-port PORT         UDP port (default: %d)\n"
-                "  -p, --http-port PORT        HTTP/WS port (default: %d)\n"
-                "      --ch-host HOST          ClickHouse host (default: %s)\n"
-                "      --ch-port PORT          ClickHouse port (default: %d)\n"
-                "      --ch-db DB              ClickHouse database (default: %s)\n"
+                "  -u, --udp-port PORT         UDP port (default: {})\n"
+                "  -p, --http-port PORT        HTTP/WS port (default: {})\n"
+                "      --ch-host HOST          ClickHouse host (default: {})\n"
+                "      --ch-port PORT          ClickHouse port (default: {})\n"
+                "      --ch-db DB              ClickHouse database (default: {})\n"
                 "      --ch-user USER          ClickHouse user\n"
                 "      --ch-password PASS      ClickHouse password\n"
-                "  -m, --mqtt-broker URL       MQTT broker (default: %s)\n"
-                "      --diagnosis-interval MS Diagnosis interval (default: %d)\n"
-                "      --prediction-interval MS Prediction interval (default: %d)\n"
-                "      --config PATH           Model config JSON (default: %s)\n"
-                "  -h, --help                  Show this help\n",
+                "  -m, --mqtt-broker URL       MQTT broker (default: {})\n"
+                "      --diagnosis-interval MS Diagnosis interval (default: {})\n"
+                "      --prediction-interval MS Prediction interval (default: {})\n"
+                "      --metrics-port PORT     Prometheus metrics port (default: {})\n"
+                "      --config PATH           Model config JSON (default: {})\n"
+                "  -h, --help                  Show this help",
                 DEFAULT_UDP_PORT, DEFAULT_HTTP_PORT, DEFAULT_CH_HOST,
                 DEFAULT_CH_PORT, DEFAULT_CH_DB, DEFAULT_MQTT_BROKER,
                 DEFAULT_DIAGNOSIS_INTERVAL_MS, DEFAULT_PREDICTION_INTERVAL_MS,
-                DEFAULT_CONFIG_PATH);
+                DEFAULT_METRICS_PORT, DEFAULT_CONFIG_PATH);
             std::exit(0);
         }
     }
@@ -257,10 +270,100 @@ int main(int argc, char** argv) {
 
     AppConfig config = parse_args(argc, argv);
 
-    std::printf("[MAIN] Nuclear Pump Monitoring Server starting\n");
-    std::printf("[MAIN] UDP: %d, HTTP: %d, CH: %s:%d/%s, MQTT: %s, Config: %s\n",
-        config.udp_port, config.http_port, config.ch_host.c_str(), config.ch_port,
-        config.ch_db.c_str(), config.mqtt_broker.c_str(), config.config_path.c_str());
+    spdlog::set_level(spdlog::level::info);
+    spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%n] [%^%l%$] %v");
+    auto main_logger = spdlog::stdout_color_mt("main");
+    spdlog::set_default_logger(main_logger);
+    spdlog::stdout_color_mt("ethercat");
+    spdlog::stdout_color_mt("diagnoser");
+    spdlog::stdout_color_mt("predictor");
+    spdlog::stdout_color_mt("alarm");
+    spdlog::stdout_color_mt("clickhouse");
+
+    spdlog::info("Nuclear Pump Monitoring Server starting");
+    spdlog::info("UDP: {}, HTTP: {}, CH: {}:{}/{}, MQTT: {}, Config: {}, Metrics: {}",
+        config.udp_port, config.http_port, config.ch_host, config.ch_port,
+        config.ch_db, config.mqtt_broker, config.config_path, config.metrics_port);
+
+    auto prom_registry = std::make_shared<prometheus::Registry>();
+    std::string metrics_addr = "0.0.0.0:" + std::to_string(config.metrics_port);
+    prometheus::Exposer prom_exposer(metrics_addr);
+    prom_exposer.RegisterCollectable(prom_registry);
+
+    auto& pump_sensor_readings_family = prometheus::BuildCounter()
+        .Name("pump_sensor_readings_total")
+        .Help("Total sensor readings received")
+        .Register(*prom_registry);
+    auto& sensor_readings_counter = pump_sensor_readings_family.Add({});
+
+    auto& pump_diagnosis_family = prometheus::BuildCounter()
+        .Name("pump_diagnosis_total")
+        .Help("Total diagnoses performed")
+        .Register(*prom_registry);
+    std::map<std::string, prometheus::Counter*> diag_counters;
+    for (int p = 1; p <= NUM_PUMPS; ++p) {
+        for (int f = 0; f <= 4; ++f) {
+            for (int s = 0; s <= 4; ++s) {
+                std::string key = std::to_string(p) + "_" + fault_type_name(f) + "_" + severity_name(s);
+                diag_counters[key] = &pump_diagnosis_family.Add({
+                    {"pump_id", std::to_string(p)},
+                    {"fault_type", fault_type_name(f)},
+                    {"severity", severity_name(s)}
+                });
+            }
+        }
+    }
+
+    auto& pump_prediction_rul_family = prometheus::BuildGauge()
+        .Name("pump_prediction_rul_days")
+        .Help("Predicted RUL in days per pump")
+        .Register(*prom_registry);
+    std::map<uint8_t, prometheus::Gauge*> rul_gauges;
+    for (int i = 1; i <= NUM_PUMPS; ++i) {
+        rul_gauges[static_cast<uint8_t>(i)] = &pump_prediction_rul_family.Add({{"pump_id", std::to_string(i)}});
+    }
+
+    auto& pump_health_index_family = prometheus::BuildGauge()
+        .Name("pump_health_index")
+        .Help("Health index per pump")
+        .Register(*prom_registry);
+    std::map<uint8_t, prometheus::Gauge*> health_gauges;
+    for (int i = 1; i <= NUM_PUMPS; ++i) {
+        health_gauges[static_cast<uint8_t>(i)] = &pump_health_index_family.Add({{"pump_id", std::to_string(i)}});
+    }
+
+    auto& pump_alerts_family = prometheus::BuildCounter()
+        .Name("pump_alerts_total")
+        .Help("Total alerts generated")
+        .Register(*prom_registry);
+    std::map<std::string, prometheus::Counter*> alert_counters;
+    for (int p = 1; p <= NUM_PUMPS; ++p) {
+        for (int l = 1; l <= 2; ++l) {
+            std::string key = std::to_string(p) + "_" + std::to_string(l);
+            alert_counters[key] = &pump_alerts_family.Add({
+                {"pump_id", std::to_string(p)},
+                {"level", std::to_string(l)}
+            });
+        }
+    }
+
+    auto& pump_ws_connections_family = prometheus::BuildGauge()
+        .Name("pump_ws_connections")
+        .Help("Current WebSocket connections")
+        .Register(*prom_registry);
+    auto& ws_conn_gauge = pump_ws_connections_family.Add({});
+
+    auto& pump_ch_writes_family = prometheus::BuildCounter()
+        .Name("pump_ch_writes_total")
+        .Help("Total ClickHouse batch writes")
+        .Register(*prom_registry);
+    auto& ch_writes_counter = pump_ch_writes_family.Add({});
+
+    auto& pump_ch_write_errors_family = prometheus::BuildCounter()
+        .Name("pump_ch_write_errors_total")
+        .Help("Total ClickHouse write errors")
+        .Register(*prom_registry);
+    auto& ch_write_errors_counter = pump_ch_write_errors_family.Add({});
 
     auto shared_state = std::make_shared<SharedState>();
 
@@ -285,7 +388,7 @@ int main(int argc, char** argv) {
     AlarmAgent alarm_agent(config.mqtt_broker);
 
     diagnoser.start(config.diagnosis_interval_ms,
-        [&shared_state, &alarm_agent](uint8_t pump_id, const DiagnosisResult& result) {
+        [&shared_state, &alarm_agent, &diag_counters](uint8_t pump_id, const DiagnosisResult& result) {
             json diag_json = {
                 {"pump_id", pump_id},
                 {"fault_type", fault_type_name(result.fault_type)},
@@ -308,10 +411,16 @@ int main(int argc, char** argv) {
             shared_state->add_ws_broadcast_message("diagnosis", diag_json);
 
             alarm_agent.on_diagnosis(pump_id, result);
+
+            std::string diag_key = std::to_string(pump_id) + "_" + fault_type_name(result.fault_type) + "_" + severity_name(result.severity);
+            auto diag_it = diag_counters.find(diag_key);
+            if (diag_it != diag_counters.end()) {
+                diag_it->second->Increment();
+            }
         });
 
     predictor.start(config.prediction_interval_ms,
-        [&shared_state, &alarm_agent](uint8_t pump_id, const PredictionResult& pred, const WorkOrder& order) {
+        [&shared_state, &alarm_agent, &rul_gauges, &health_gauges](uint8_t pump_id, const PredictionResult& pred, const WorkOrder& order) {
             json pred_json = {
                 {"pump_id", pump_id},
                 {"rul_days", pred.rul_days},
@@ -330,9 +439,18 @@ int main(int argc, char** argv) {
             shared_state->add_ws_broadcast_message("prediction", pred_json);
 
             alarm_agent.on_prediction(pump_id, pred, order);
+
+            auto rul_it = rul_gauges.find(pump_id);
+            if (rul_it != rul_gauges.end()) {
+                rul_it->second->Set(pred.rul_days);
+            }
+            auto health_it = health_gauges.find(pump_id);
+            if (health_it != health_gauges.end()) {
+                health_it->second->Set(pred.health_index);
+            }
         });
 
-    alarm_agent.start([&shared_state](const AlertEvent& evt) {
+    alarm_agent.start([&shared_state, &alert_counters](const AlertEvent& evt) {
         json alert_json = {
             {"pump_id", evt.pump_id},
             {"alert_level", evt.alert_level},
@@ -340,6 +458,12 @@ int main(int argc, char** argv) {
             {"fault_type", fault_type_name(evt.fault_type)},
         };
         shared_state->add_ws_broadcast_message("alert", alert_json);
+
+        std::string alert_key = std::to_string(evt.pump_id) + "_" + std::to_string(evt.alert_level);
+        auto alert_it = alert_counters.find(alert_key);
+        if (alert_it != alert_counters.end()) {
+            alert_it->second->Increment();
+        }
     });
 
     std::mutex ch_batch_mutex;
@@ -347,7 +471,7 @@ int main(int argc, char** argv) {
     ch_batch.reserve(512);
 
     std::thread ch_thread([&]() {
-        std::printf("[CH] Writer thread started\n");
+        spdlog::info("CH Writer thread started");
         while (g_running.load()) {
             std::vector<SensorReading> to_write;
             {
@@ -359,8 +483,10 @@ int main(int argc, char** argv) {
             if (!to_write.empty()) {
                 try {
                     ch_writer.write_batch(to_write);
+                    ch_writes_counter.Increment();
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[CH] Write error: %s\n", e.what());
+                    ch_write_errors_counter.Increment();
+                    spdlog::error("CH Write error: {}", e.what());
                 }
             }
             std::this_thread::sleep_for(100ms);
@@ -368,10 +494,10 @@ int main(int argc, char** argv) {
         {
             std::lock_guard<std::mutex> lock(ch_batch_mutex);
             if (!ch_batch.empty()) {
-                try { ch_writer.write_batch(ch_batch); } catch (...) {}
+                try { ch_writer.write_batch(ch_batch); ch_writes_counter.Increment(); } catch (...) { ch_write_errors_counter.Increment(); }
             }
         }
-        std::printf("[CH] Writer thread stopped\n");
+        spdlog::info("CH Writer thread stopped");
     });
 
     ethercat.start([&](const std::vector<SensorReading>& readings) {
@@ -379,6 +505,7 @@ int main(int argc, char** argv) {
             shared_state->update_reading(r);
             diagnoser.feed(r);
             predictor.feed(r);
+            sensor_readings_counter.Increment();
         }
         {
             std::lock_guard<std::mutex> lock(ch_batch_mutex);
@@ -390,7 +517,7 @@ int main(int argc, char** argv) {
     });
 
     std::thread sensor_broadcast_thread([&]() {
-        std::printf("[SENSOR-BCAST] Sensor broadcast thread started\n");
+        spdlog::info("Sensor broadcast thread started");
         while (g_running.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(DEFAULT_WS_BROADCAST_INTERVAL_MS));
             if (!g_running.load()) break;
@@ -421,7 +548,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        std::printf("[SENSOR-BCAST] Sensor broadcast thread stopped\n");
+        spdlog::info("Sensor broadcast thread stopped");
     });
 
     uWS::App app;
@@ -619,13 +746,14 @@ int main(int argc, char** argv) {
         ws->subscribe("diagnosis");
         ws->subscribe("prediction");
         ws->subscribe("alert");
-    }).onOpen([&ws_connections, &ws_connections_mutex](auto* ws) {
+    }).onOpen([&ws_connections, &ws_connections_mutex, &ws_conn_gauge](auto* ws) {
         auto conn_id = next_conn_id();
         ws->getUserData()->conn_id = conn_id;
         {
             std::lock_guard<std::mutex> lock(ws_connections_mutex);
             ws_connections[conn_id] = ws;
         }
+        ws_conn_gauge.Increment();
         json hello = {{"topic", "connected"}, {"data", {{"conn_id", conn_id}, {"message", "Pump Monitor WS"}}}};
         ws->send(hello.dump(), uWS::OpCode::TEXT);
     }).onMessage([&shared_state](auto* ws, std::string_view message, uWS::OpCode opCode) {
@@ -642,10 +770,11 @@ int main(int argc, char** argv) {
                 }
             }
         } catch (const json::parse_error&) {}
-    }).onClose([&ws_connections, &ws_connections_mutex](auto* ws, int code, std::string_view) {
+    }).onClose([&ws_connections, &ws_connections_mutex, &ws_conn_gauge](auto* ws, int code, std::string_view) {
         auto conn_id = ws->getUserData()->conn_id;
         std::lock_guard<std::mutex> lock(ws_connections_mutex);
         ws_connections.erase(conn_id);
+        ws_conn_gauge.Decrement();
     }).onUpgrade([](auto* res, auto* req, auto* context) {
         res->template upgrade<PerSocketData>({}, req->getHeader("sec-websocket-key"),
             req->getHeader("sec-websocket-protocol"), req->getHeader("sec-websocket-extensions"), context);
@@ -669,17 +798,17 @@ int main(int argc, char** argv) {
         }
     });
 
-    std::printf("[MAIN] Starting HTTP/WebSocket server on port %d\n", config.http_port);
+    spdlog::info("Starting HTTP/WebSocket server on port {}", config.http_port);
     app.listen(config.http_port, [&](auto* listen_socket) {
         if (listen_socket) {
-            std::printf("[MAIN] Server listening on port %d\n", config.http_port);
+            spdlog::info("Server listening on port {}", config.http_port);
         } else {
-            std::fprintf(stderr, "[MAIN] Failed to listen on port %d\n", config.http_port);
+            spdlog::error("Failed to listen on port {}", config.http_port);
             g_running.store(false);
         }
     }).run();
 
-    std::printf("[MAIN] Shutting down...\n");
+    spdlog::info("Shutting down...");
     g_running.store(false);
 
     ethercat.stop();
@@ -692,6 +821,6 @@ int main(int argc, char** argv) {
     sensor_broadcast_thread.join();
     ws_broadcast_thread.join();
 
-    std::printf("[MAIN] Server shutdown complete\n");
+    spdlog::info("Server shutdown complete");
     return 0;
 }

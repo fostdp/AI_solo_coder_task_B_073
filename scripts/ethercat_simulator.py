@@ -6,7 +6,8 @@ import math
 import random
 import threading
 import argparse
-from dataclasses import dataclass, field
+import os
+from dataclasses import dataclass
 from enum import IntEnum
 from typing import List, Dict, Optional
 import numpy as np
@@ -61,6 +62,22 @@ SENSOR_LAYOUT = {
     },
 }
 
+TYPE_OFFSETS = {
+    "vibration": 0,
+    "temperature": 24,
+    "displacement": 40,
+    "speed": 48,
+    "current": 52,
+}
+
+FAULT_NAMES = {
+    FaultMode.NORMAL: "Normal",
+    FaultMode.INNER_RACE: "Inner Race Defect",
+    FaultMode.OUTER_RACE: "Outer Race Defect",
+    FaultMode.ROLLING_ELEMENT: "Rolling Element Defect",
+    FaultMode.SEAL_FAILURE: "Seal Failure",
+}
+
 
 @dataclass
 class PumpConfig:
@@ -82,6 +99,9 @@ class SignalGenerator:
         self.bpf = self._bearing_freq(pump.base_rpm)
         self.fault_freqs = self._compute_fault_freqs()
 
+        self._vibration_phase = {s: self.rng.uniform(0, 2 * math.pi) for s in range(1, 31)}
+        self._temp_drift_phase = self.rng.uniform(0, 2 * math.pi)
+
     def _bearing_freq(self, rpm: float) -> dict:
         fr = rpm / 60.0
         n_rollers = 9
@@ -97,54 +117,57 @@ class SignalGenerator:
     def _compute_fault_freqs(self) -> list:
         freqs = []
         if self.pump.fault_mode == FaultMode.INNER_RACE:
-            freqs = [(self.bpf["bpfi"], 0.5 + self.pump.fault_severity * 2.0)]
+            base_amp = 0.5 + self.pump.fault_severity * 2.0
+            freqs = [(self.bpf["bpfi"], base_amp, h) for h in range(1, 8)]
         elif self.pump.fault_mode == FaultMode.OUTER_RACE:
-            freqs = [(self.bpf["bpfo"], 0.5 + self.pump.fault_severity * 2.0)]
+            base_amp = 0.4 + self.pump.fault_severity * 1.8
+            freqs = [(self.bpf["bpfo"], base_amp, h) for h in range(1, 8)]
         elif self.pump.fault_mode == FaultMode.ROLLING_ELEMENT:
-            freqs = [(self.bpf["bsf"], 0.3 + self.pump.fault_severity * 1.5)]
+            base_amp = 0.3 + self.pump.fault_severity * 1.5
+            freqs = [(self.bpf["bsf"], base_amp, h) for h in range(1, 6)]
         elif self.pump.fault_mode == FaultMode.SEAL_FAILURE:
-            freqs = [(self.bpf["fr"] * 0.5, 0.2 + self.pump.fault_severity * 1.0)]
+            base_amp = 0.2 + self.pump.fault_severity * 1.0
+            freqs = [(self.bpf["fr"] * 0.5, base_amp, 1)]
         return freqs
 
     def _vibration_signal(self, sensor_id: int, location: str) -> float:
-        base_amp = 0.5 + 0.3 * math.sin(2 * math.pi * 0.01 * self.t)
-        signal = base_amp * math.sin(2 * math.pi * self.bpf["fr"] * self.t)
+        phase = self._vibration_phase.get(sensor_id, 0.0)
+        base_amp = 0.5 + 0.3 * math.sin(2 * math.pi * 0.01 * self.t + phase)
+        signal = base_amp * math.sin(2 * math.pi * self.bpf["fr"] * self.t + phase)
 
         for harmonic in range(2, 6):
             signal += (base_amp / harmonic) * math.sin(
-                2 * math.pi * self.bpf["fr"] * harmonic * self.t + self.rng.gauss(0, 0.1)
+                2 * math.pi * self.bpf["fr"] * harmonic * self.t + phase + self.rng.gauss(0, 0.1)
             )
 
         noise = self.rng.gauss(0, 0.1)
 
         fault_signal = 0.0
-        for fault_freq, fault_amp in self.fault_freqs:
+        for fault_freq, fault_amp, harmonic_order in self.fault_freqs:
             is_relevant = False
             if self.pump.fault_mode == FaultMode.INNER_RACE and "bearing" in location:
-                is_relevant = "de" in location or "inner" in location
+                is_relevant = True
             elif self.pump.fault_mode == FaultMode.OUTER_RACE and "bearing" in location:
-                is_relevant = "de" in location or "outer" in location
+                is_relevant = True
             elif self.pump.fault_mode == FaultMode.ROLLING_ELEMENT and "bearing" in location:
                 is_relevant = True
             elif self.pump.fault_mode == FaultMode.SEAL_FAILURE and "seal" in location:
                 is_relevant = True
 
             if is_relevant:
-                amp_mod = fault_amp * self.pump.fault_severity * self.pump.degradation_factor
-                impulse = 0.0
-                for h in range(1, 8):
-                    impulse += (amp_mod / h) * math.sin(
-                        2 * math.pi * fault_freq * h * self.t + self.rng.gauss(0, 0.05)
-                    )
+                amp_mod = (fault_amp / harmonic_order) * self.pump.fault_severity * self.pump.degradation_factor
                 ring_freq = 3000.0 + self.rng.gauss(0, 100)
-                decay = math.exp(-30.0 * (self.t % (1.0 / max(fault_freq, 0.1))))
-                fault_signal += impulse * decay * math.sin(2 * math.pi * ring_freq * self.t) * 0.3
+                period = 1.0 / max(fault_freq, 0.1)
+                decay = math.exp(-30.0 * (self.t % period))
+                fault_signal += amp_mod * decay * math.sin(
+                    2 * math.pi * fault_freq * harmonic_order * self.t + self.rng.gauss(0, 0.05)
+                )
+                fault_signal += amp_mod * 0.3 * decay * math.sin(2 * math.pi * ring_freq * self.t)
 
-        total = signal + fault_signal + noise
-        return total
+        return signal + fault_signal + noise
 
     def _temperature_signal(self, sensor_id: int, location: str) -> float:
-        base_temp = {"bearing": 65.0, "seal": 55.0, "motor": 75.0, "flywheel": 45.0}
+        base_temp = {"bearing": 65.0, "seal": 55.0, "motor": 75.0, "flywheel": 45.0, "shaft": 50.0}
         loc_key = "bearing"
         for k in base_temp:
             if k in location:
@@ -152,13 +175,13 @@ class SignalGenerator:
                 break
 
         base = base_temp.get(loc_key, 60.0)
-        drift = 2.0 * math.sin(2 * math.pi * 0.001 * self.t)
+        drift = 2.0 * math.sin(2 * math.pi * 0.001 * self.t + self._temp_drift_phase)
         noise = self.rng.gauss(0, 0.5)
 
         fault_heat = 0.0
         if self.pump.fault_mode != FaultMode.NORMAL:
             if (self.pump.fault_mode == FaultMode.SEAL_FAILURE and "seal" in location) or \
-               (self.pump.fault_mode != FaultMode.SEAL_FAILURE and "bearing" in location):
+               (self.pump.fault_mode != FaultMode.SEAL_FAILURE and ("bearing" in location or "seal" in location)):
                 fault_heat = self.pump.fault_severity * self.pump.degradation_factor * 15.0
                 fault_heat += self.pump.fault_severity * self.pump.degradation_factor * 5.0 * math.sin(
                     2 * math.pi * 0.0005 * self.t
@@ -171,7 +194,7 @@ class SignalGenerator:
         noise = self.rng.gauss(0, 0.005)
 
         fault_disp = 0.0
-        if self.pump.fault_mode != FaultMode.NORMAL and "bearing" in location:
+        if self.pump.fault_mode != FaultMode.NORMAL and ("bearing" in location or "seal" in location):
             fault_disp = self.pump.fault_severity * self.pump.degradation_factor * 0.02 * math.sin(
                 2 * math.pi * self.bpf["fr"] * 2 * self.t
             )
@@ -196,10 +219,12 @@ class SignalGenerator:
     def generate(self) -> List[dict]:
         readings = []
         self.t += self.dt
+        ts_ms = int(time.time() * 1000)
+        base_offset = (self.pump.pump_id - 1) * 60
 
         for location, sensors in SENSOR_LAYOUT.items():
             for sensor_id in sensors.get("vibration", []):
-                global_id = (self.pump.pump_id - 1) * 60 + sensor_id
+                global_id = base_offset + TYPE_OFFSETS["vibration"] + sensor_id
                 val = self._vibration_signal(sensor_id, location)
                 readings.append({
                     "pump_id": self.pump.pump_id,
@@ -207,11 +232,11 @@ class SignalGenerator:
                     "sensor_type": SensorType.VIBRATION,
                     "location": location,
                     "value": round(val, 4),
-                    "timestamp": int(time.time() * 1000),
+                    "timestamp": ts_ms,
                 })
 
             for sensor_id in sensors.get("temperature", []):
-                global_id = (self.pump.pump_id - 1) * 60 + 24 + sensor_id
+                global_id = base_offset + TYPE_OFFSETS["temperature"] + sensor_id
                 val = self._temperature_signal(sensor_id, location)
                 readings.append({
                     "pump_id": self.pump.pump_id,
@@ -219,11 +244,11 @@ class SignalGenerator:
                     "sensor_type": SensorType.TEMPERATURE,
                     "location": location,
                     "value": round(val, 4),
-                    "timestamp": int(time.time() * 1000),
+                    "timestamp": ts_ms,
                 })
 
             for sensor_id in sensors.get("displacement", []):
-                global_id = (self.pump.pump_id - 1) * 60 + 40 + sensor_id
+                global_id = base_offset + TYPE_OFFSETS["displacement"] + sensor_id
                 val = self._displacement_signal(sensor_id, location)
                 readings.append({
                     "pump_id": self.pump.pump_id,
@@ -231,11 +256,11 @@ class SignalGenerator:
                     "sensor_type": SensorType.DISPLACEMENT,
                     "location": location,
                     "value": round(val, 4),
-                    "timestamp": int(time.time() * 1000),
+                    "timestamp": ts_ms,
                 })
 
             for sensor_id in sensors.get("speed", []):
-                global_id = (self.pump.pump_id - 1) * 60 + 48 + sensor_id
+                global_id = base_offset + TYPE_OFFSETS["speed"] + sensor_id
                 val = self._speed_signal(sensor_id)
                 readings.append({
                     "pump_id": self.pump.pump_id,
@@ -243,11 +268,11 @@ class SignalGenerator:
                     "sensor_type": SensorType.SPEED,
                     "location": location,
                     "value": round(val, 4),
-                    "timestamp": int(time.time() * 1000),
+                    "timestamp": ts_ms,
                 })
 
             for sensor_id in sensors.get("current", []):
-                global_id = (self.pump.pump_id - 1) * 60 + 52 + sensor_id
+                global_id = base_offset + TYPE_OFFSETS["current"] + sensor_id
                 val = self._current_signal(sensor_id)
                 readings.append({
                     "pump_id": self.pump.pump_id,
@@ -255,7 +280,7 @@ class SignalGenerator:
                     "sensor_type": SensorType.CURRENT,
                     "location": location,
                     "value": round(val, 4),
-                    "timestamp": int(time.time() * 1000),
+                    "timestamp": ts_ms,
                 })
 
         return readings
@@ -266,7 +291,8 @@ def encode_packet(readings: List[dict]) -> bytes:
         "readings": readings,
         "frame_count": len(readings),
     }, separators=(',', ':')).encode('utf-8')
-    header = struct.pack('!HHI', 0xECA7, len(readings), int(time.time() * 1000))
+    ts_ms = int(time.time() * 1000) & 0xFFFFFFFF
+    header = struct.pack('!HHI', 0xECA7, len(readings), ts_ms)
     return header + payload
 
 
@@ -282,7 +308,7 @@ class EtherCATSimulator:
         fault_config = fault_config or {}
         self.pumps: List[PumpConfig] = []
         for i in range(1, 5):
-            fc = fault_config.get(i, {})
+            fc = fault_config.get(str(i), fault_config.get(i, {}))
             pump = PumpConfig(
                 pump_id=i,
                 fault_mode=FaultMode(fc.get("fault_mode", 0)),
@@ -293,13 +319,17 @@ class EtherCATSimulator:
 
         self.generators = [SignalGenerator(p) for p in self.pumps]
         self.stats = {"packets_sent": 0, "readings_sent": 0, "errors": 0}
+        self._stats_lock = threading.Lock()
 
     def start(self):
         self.running = True
+        total_sensors = sum(len(g.generate()) for g in self.generators) // max(len(self.generators), 1)
         print(f"[EtherCAT Sim] Starting simulator -> {self.host}:{self.port}")
-        print(f"[EtherCAT Sim] Interval: {self.interval_ms}ms, Pumps: {len(self.pumps)}")
+        print(f"[EtherCAT Sim] Interval: {self.interval_ms}ms, Pumps: {len(self.pumps)}, "
+              f"Sensors/pump: ~{total_sensors}")
         for p in self.pumps:
-            status = f"Pump#{p.pump_id}: {FaultMode(p.fault_mode).name}"
+            fault_name = FAULT_NAMES.get(FaultMode(p.fault_mode), "Unknown")
+            status = f"Pump#{p.pump_id}: {fault_name}"
             if p.fault_mode != FaultMode.NORMAL:
                 status += f" severity={p.fault_severity:.2f} deg={p.degradation_factor:.2f}"
             print(f"  {status}")
@@ -313,8 +343,9 @@ class EtherCATSimulator:
         try:
             while self.running:
                 time.sleep(1.0)
-                print(f"[EtherCAT Sim] Stats: packets={self.stats['packets_sent']}, "
-                      f"readings={self.stats['readings_sent']}, errors={self.stats['errors']}")
+                with self._stats_lock:
+                    print(f"[EtherCAT Sim] Stats: packets={self.stats['packets_sent']}, "
+                          f"readings={self.stats['readings_sent']}, errors={self.stats['errors']}")
         except KeyboardInterrupt:
             print("\n[EtherCAT Sim] Stopping...")
             self.running = False
@@ -325,11 +356,11 @@ class EtherCATSimulator:
                 readings = generator.generate()
                 packet = encode_packet(readings)
                 self.sock.sendto(packet, (self.host, self.port))
-                with threading.Lock():
+                with self._stats_lock:
                     self.stats["packets_sent"] += 1
                     self.stats["readings_sent"] += len(readings)
             except Exception as e:
-                with threading.Lock():
+                with self._stats_lock:
                     self.stats["errors"] += 1
                 print(f"[EtherCAT Sim] Error: {e}")
 
@@ -340,25 +371,46 @@ class EtherCATSimulator:
         self.sock.close()
 
 
+def load_fault_config(path: str) -> Dict:
+    if not path or not os.path.exists(path):
+        return {}
+    with open(path, 'r') as f:
+        return json.load(f)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="EtherCAT Simulator for Pump Monitoring")
-    parser.add_argument("--host", default="127.0.0.1", help="Backend UDP host")
-    parser.add_argument("--port", type=int, default=5000, help="Backend UDP port")
-    parser.add_argument("--interval", type=int, default=100, help="Send interval in ms")
-    parser.add_argument("--fault-pump", type=int, default=0, help="Pump ID to inject fault (1-4)")
+    parser = argparse.ArgumentParser(description="EtherCAT Simulator for Pump Monitoring System")
+    parser.add_argument("--host", default="127.0.0.1", help="Backend UDP host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=5000, help="Backend UDP port (default: 5000)")
+    parser.add_argument("--interval", type=int, default=100, help="Send interval in ms (default: 100)")
+    parser.add_argument("--num-pumps", type=int, default=4, help="Number of pumps to simulate (default: 4)")
+    parser.add_argument("--fault-pump", type=int, default=0,
+                        help="Pump ID to inject fault (1-4), 0=none")
     parser.add_argument("--fault-type", type=int, default=0,
-                        help="Fault type: 0=Normal,1=InnerRace,2=OuterRace,3=RollingElement,4=SealFailure")
-    parser.add_argument("--fault-severity", type=float, default=0.5, help="Fault severity 0-1")
-    parser.add_argument("--degradation", type=float, default=1.0, help="Degradation factor")
+                        help="Fault type: 0=Normal 1=InnerRace 2=OuterRace 3=RollingElement 4=SealFailure")
+    parser.add_argument("--fault-severity", type=float, default=0.5,
+                        help="Fault severity 0.0-1.0 (default: 0.5)")
+    parser.add_argument("--degradation", type=float, default=1.0,
+                        help="Degradation factor (default: 1.0)")
+    parser.add_argument("--fault-config", default="",
+                        help="Path to JSON fault config file (overrides --fault-pump etc.)")
+    parser.add_argument("--duration", type=int, default=0,
+                        help="Run duration in seconds, 0=infinite (default: 0)")
     args = parser.parse_args()
 
-    fault_config = {}
-    if args.fault_pump > 0:
-        fault_config[args.fault_pump] = {
-            "fault_mode": args.fault_type,
-            "fault_severity": args.fault_severity,
-            "degradation_factor": args.degradation,
+    if args.fault_config:
+        fault_config = load_fault_config(args.fault_config)
+        print(f"[EtherCAT Sim] Loaded fault config from {args.fault_config}")
+    elif args.fault_pump > 0:
+        fault_config = {
+            str(args.fault_pump): {
+                "fault_mode": args.fault_type,
+                "fault_severity": args.fault_severity,
+                "degradation_factor": args.degradation,
+            }
         }
+    else:
+        fault_config = {}
 
     sim = EtherCATSimulator(
         host=args.host,
@@ -366,6 +418,18 @@ def main():
         interval_ms=args.interval,
         fault_config=fault_config,
     )
+
+    if args.duration > 0:
+        import threading as _thr
+
+        def _duration_watcher():
+            time.sleep(args.duration)
+            print(f"\n[EtherCAT Sim] Duration {args.duration}s reached, stopping...")
+            sim.running = False
+
+        t = _thr.Thread(target=_duration_watcher, daemon=True)
+        t.start()
+
     sim.start()
 
 

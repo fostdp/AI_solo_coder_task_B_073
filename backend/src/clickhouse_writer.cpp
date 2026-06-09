@@ -1,7 +1,7 @@
 #include "clickhouse_writer.h"
 
 #include <chrono>
-#include <cstdio>
+#include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <thread>
 
@@ -36,8 +36,7 @@ void ClickHouseWriter::ensure_connection() {
             client_.Execute("SELECT 1");
             return;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[CH] Connection attempt %d failed: %s\n",
-                         attempt + 1, e.what());
+            spdlog::get("clickhouse")->warn("Connection attempt {} failed: {}", attempt + 1, e.what());
             if (attempt < kMaxRetries - 1) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(kRetryDelayMs));
             }
@@ -82,8 +81,7 @@ void ClickHouseWriter::write_batch(const std::vector<SensorReading>& readings) {
             client_.Insert("sensor_raw", block);
             return;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[CH] Write attempt %d failed: %s\n",
-                         attempt + 1, e.what());
+            spdlog::get("clickhouse")->warn("Write attempt {} failed: {}", attempt + 1, e.what());
             if (attempt < kMaxRetries - 1) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(kRetryDelayMs));
                 ensure_connection();
@@ -136,8 +134,7 @@ std::vector<SensorDataRow> ClickHouseWriter::query_sensor_data(
             });
             return result;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[CH] Query sensor_data attempt %d failed: %s\n",
-                         attempt + 1, e.what());
+            spdlog::get("clickhouse")->warn("Query sensor_data attempt {} failed: {}", attempt + 1, e.what());
             if (attempt < kMaxRetries - 1) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(kRetryDelayMs));
                 ensure_connection();
@@ -199,8 +196,7 @@ SpectrumRow ClickHouseWriter::query_spectrum(uint8_t pump_id, uint16_t sensor_id
             });
             return row;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[CH] Query spectrum attempt %d failed: %s\n",
-                         attempt + 1, e.what());
+            spdlog::get("clickhouse")->warn("Query spectrum attempt {} failed: {}", attempt + 1, e.what());
             if (attempt < kMaxRetries - 1) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(kRetryDelayMs));
                 ensure_connection();
@@ -251,8 +247,7 @@ DiagnosisRow ClickHouseWriter::query_latest_diagnosis(uint8_t pump_id) {
             });
             return row;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[CH] Query diagnosis attempt %d failed: %s\n",
-                         attempt + 1, e.what());
+            spdlog::get("clickhouse")->warn("Query diagnosis attempt {} failed: {}", attempt + 1, e.what());
             if (attempt < kMaxRetries - 1) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(kRetryDelayMs));
                 ensure_connection();
@@ -299,8 +294,7 @@ PredictionRow ClickHouseWriter::query_latest_prediction(uint8_t pump_id) {
             });
             return row;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[CH] Query prediction attempt %d failed: %s\n",
-                         attempt + 1, e.what());
+            spdlog::get("clickhouse")->warn("Query prediction attempt {} failed: {}", attempt + 1, e.what());
             if (attempt < kMaxRetries - 1) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(kRetryDelayMs));
                 ensure_connection();
@@ -346,8 +340,7 @@ std::vector<AlertRow> ClickHouseWriter::query_active_alerts() {
             });
             return result;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[CH] Query alerts attempt %d failed: %s\n",
-                         attempt + 1, e.what());
+            spdlog::get("clickhouse")->warn("Query alerts attempt {} failed: {}", attempt + 1, e.what());
             if (attempt < kMaxRetries - 1) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(kRetryDelayMs));
                 ensure_connection();
@@ -365,8 +358,7 @@ void ClickHouseWriter::acknowledge_alert(const std::string& alert_id) {
             client_.Execute(query);
             return;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[CH] Acknowledge alert attempt %d failed: %s\n",
-                         attempt + 1, e.what());
+            spdlog::get("clickhouse")->warn("Acknowledge alert attempt {} failed: {}", attempt + 1, e.what());
             if (attempt < kMaxRetries - 1) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(kRetryDelayMs));
                 ensure_connection();
@@ -412,8 +404,7 @@ std::vector<MaintenanceRow> ClickHouseWriter::query_maintenance_orders() {
             });
             return result;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[CH] Query maintenance attempt %d failed: %s\n",
-                         attempt + 1, e.what());
+            spdlog::get("clickhouse")->warn("Query maintenance attempt {} failed: {}", attempt + 1, e.what());
             if (attempt < kMaxRetries - 1) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(kRetryDelayMs));
                 ensure_connection();

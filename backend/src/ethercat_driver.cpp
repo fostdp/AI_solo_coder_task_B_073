@@ -1,6 +1,6 @@
 #include "ethercat_driver.h"
 #include <nlohmann/json.hpp>
-#include <cstdio>
+#include <spdlog/spdlog.h>
 #include <cstring>
 
 #ifdef _WIN32
@@ -66,8 +66,7 @@ void EtherCATDriver::start(DataCallback callback) {
 
     recv_thread_ = std::thread(&EtherCATDriver::receive_loop, this);
 
-    std::printf("[ETHERCAT] Started: port=%d, workers=%d, ring=%zu, rcvbuf=4MB\n",
-        port_, num_workers_, kRingSize);
+    spdlog::get("ethercat")->info("Started: port={}, workers={}, ring={}, rcvbuf=4MB", port_, num_workers_, kRingSize);
 }
 
 void EtherCATDriver::receive_loop() {
@@ -118,7 +117,7 @@ void EtherCATDriver::receive_loop() {
 }
 
 void EtherCATDriver::worker_loop(int worker_id) {
-    std::printf("[ETHERCAT] Worker %d started\n", worker_id);
+    spdlog::get("ethercat")->info("Worker {} started", worker_id);
 
     while (running_.load()) {
         size_t rp = read_pos_.load(std::memory_order_relaxed);
@@ -151,10 +150,8 @@ void EtherCATDriver::worker_loop(int worker_id) {
         }
     }
 
-    std::printf("[ETHERCAT] Worker %d stopped (processed=%llu, dropped=%llu)\n",
-        worker_id,
-        (unsigned long long)total_processed_.load(),
-        (unsigned long long)total_dropped_.load());
+    spdlog::get("ethercat")->info("Worker {} stopped (processed={}, dropped={})", worker_id,
+        total_processed_.load(), total_dropped_.load());
 }
 
 std::vector<SensorReading> EtherCATDriver::parse_frame(const uint8_t* data, size_t len) {
@@ -218,8 +215,6 @@ void EtherCATDriver::stop() {
     WSACleanup();
 #endif
 
-    std::printf("[ETHERCAT] Stopped: received=%llu, processed=%llu, dropped=%llu\n",
-        (unsigned long long)total_received_.load(),
-        (unsigned long long)total_processed_.load(),
-        (unsigned long long)total_dropped_.load());
+    spdlog::get("ethercat")->info("Stopped: received={}, processed={}, dropped={}",
+        total_received_.load(), total_processed_.load(), total_dropped_.load());
 }

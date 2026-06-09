@@ -1,0 +1,7 @@
+FROM python:3.11-slim
+RUN pip install --no-cache-dir numpy
+WORKDIR /app
+COPY scripts/ethercat_simulator.py .
+COPY deploy/simulator/fault_config.json .
+ENTRYPOINT ["python", "ethercat_simulator.py"]
+CMD ["--host", "pump_server", "--port", "5000", "--interval", "100", "--fault-config", "/app/fault_config.json"]
