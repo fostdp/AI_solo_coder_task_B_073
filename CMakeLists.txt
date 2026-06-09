@@ -29,11 +29,11 @@ set(INCLUDE_DIRS
 
 set(SOURCE_FILES
     backend/src/main.cpp
-    backend/src/udp_receiver.cpp
+    backend/src/ethercat_driver.cpp
+    backend/src/fault_diagnoser.cpp
+    backend/src/lifetime_predictor.cpp
+    backend/src/alarm_agent.cpp
     backend/src/clickhouse_writer.cpp
-    backend/src/fault_diagnosis.cpp
-    backend/src/degradation_predictor.cpp
-    backend/src/alert_manager.cpp
     backend/src/ws_broadcast.cpp
 )
 
@@ -52,3 +52,6 @@ endif()
 if(UNIX)
     target_link_libraries(pump_server PRIVATE ssl crypto)
 endif()
+
+file(COPY ${CMAKE_SOURCE_DIR}/backend/config/model_config.json
+     DESTINATION ${CMAKE_BINARY_DIR}/config)

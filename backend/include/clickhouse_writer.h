@@ -6,6 +6,7 @@
 #include <vector>
 
 #include <clickhouse/client.h>
+#include "common.h"
 
 struct SensorDataRow {
     uint8_t pump_id;
@@ -68,15 +69,6 @@ struct MaintenanceRow {
     std::string description;
     std::string status;
     std::string priority;
-};
-
-struct SensorReading {
-    uint8_t pump_id;
-    uint16_t sensor_id;
-    uint8_t sensor_type;
-    std::string location;
-    float value;
-    int64_t timestamp_ms;
 };
 
 class ClickHouseWriter {

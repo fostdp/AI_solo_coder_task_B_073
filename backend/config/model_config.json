@@ -1,0 +1,49 @@
+{
+    "cnn": {
+        "input_size": 64,
+        "conv1": {
+            "kernel_size": 7,
+            "weights": [0.0, 0.048, 0.091, 0.128, 0.155, 0.172, 0.176],
+            "bias": 0.0
+        },
+        "conv2": {
+            "kernel_size": 5,
+            "weights": [0.15, 0.129, 0.082, 0.019, -0.048],
+            "bias": 0.0
+        },
+        "fc1_size": 32,
+        "fc2_size": 5,
+        "weight_scale": 0.05,
+        "weight_freq": 0.1
+    },
+    "bearing": {
+        "n_rollers": 9,
+        "d_roller": 0.0127,
+        "d_pitch": 0.0765,
+        "contact_angle_deg": 15.9
+    },
+    "signal_processing": {
+        "sampling_rate": 1000.0,
+        "envelope_alpha": 0.05,
+        "samples_per_rev": 64,
+        "min_samples": 256,
+        "max_buffer": 1024,
+        "fault_freq_tolerance": 5.0,
+        "max_harmonic": 5
+    },
+    "fusion": {
+        "cnn_weight": 0.6,
+        "feature_weight": 0.4,
+        "low_confidence_threshold": 0.35
+    },
+    "severity": {
+        "rms_thresholds": [2.0, 4.0, 6.0],
+        "confidence_thresholds": [0.5, 0.7, 0.8]
+    },
+    "seal_detection": {
+        "temperature_threshold": 55.0,
+        "temperature_range": 20.0,
+        "kurtosis_threshold": 4.0,
+        "kurtosis_range": 6.0
+    }
+}
