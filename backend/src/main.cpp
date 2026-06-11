@@ -31,6 +31,12 @@
 #include "lifetime_predictor.h"
 #include "alarm_agent.h"
 #include "clickhouse_writer.h"
+#include "health_scorer.h"
+#include "adaptive_thresholder.h"
+#include "transient_analyzer.h"
+#include "knowledge_base.h"
+#include "multi_pump_compare.h"
+#include "spare_parts_linker.h"
 
 using json = nlohmann::json;
 using namespace std::chrono_literals;
@@ -279,6 +285,12 @@ int main(int argc, char** argv) {
     spdlog::stdout_color_mt("predictor");
     spdlog::stdout_color_mt("alarm");
     spdlog::stdout_color_mt("clickhouse");
+    spdlog::stdout_color_mt("health_scorer");
+    spdlog::stdout_color_mt("adaptive_thresholder");
+    spdlog::stdout_color_mt("transient");
+    spdlog::stdout_color_mt("knowledge");
+    spdlog::stdout_color_mt("multi_pump_compare");
+    spdlog::stdout_color_mt("spare_parts_linker");
 
     spdlog::info("Nuclear Pump Monitoring Server starting");
     spdlog::info("UDP: {}, HTTP: {}, CH: {}:{}/{}, MQTT: {}, Config: {}, Metrics: {}",
@@ -386,9 +398,13 @@ int main(int argc, char** argv) {
     FaultDiagnoser diagnoser(config.config_path);
     LifetimePredictor predictor;
     AlarmAgent alarm_agent(config.mqtt_broker);
+    HealthScorer health_scorer;
+    AdaptiveThresholder adaptive_thresholder;
+    TransientAnalyzer transient_analyzer;
+    KnowledgeBase knowledge_base;
 
     diagnoser.start(config.diagnosis_interval_ms,
-        [&shared_state, &alarm_agent, &diag_counters](uint8_t pump_id, const DiagnosisResult& result) {
+        [&shared_state, &alarm_agent, &diag_counters, &health_scorer, &knowledge_base](uint8_t pump_id, const DiagnosisResult& result) {
             json diag_json = {
                 {"pump_id", pump_id},
                 {"fault_type", fault_type_name(result.fault_type)},
@@ -412,6 +428,46 @@ int main(int argc, char** argv) {
 
             alarm_agent.on_diagnosis(pump_id, result);
 
+            health_scorer.update_pump_data(pump_id, ps.health_index, ps.rul_days,
+                result.fault_type, result.confidence, 0.0f, 0.0f);
+
+            if (result.fault_type != 0) {
+                KnowledgeBase::DiagnosisContext kb_ctx;
+                kb_ctx.pump_id = pump_id;
+                kb_ctx.fault_type = result.fault_type;
+                kb_ctx.confidence = result.confidence;
+                kb_ctx.health_index = ps.health_index;
+                kb_ctx.rul_days = ps.rul_days;
+                knowledge_base.on_diagnosis(kb_ctx, [&shared_state](const WorkInstruction& instr) {
+                    json instr_json = {
+                        {"instruction_id", instr.instruction_id},
+                        {"pump_id", instr.pump_id},
+                        {"fault_type", fault_type_name(instr.fault_type)},
+                        {"confidence", instr.confidence},
+                        {"fault_description", instr.fault_description},
+                        {"priority", instr.priority},
+                        {"generated_at", instr.generated_at},
+                        {"required_spares", json::array()},
+                        {"knowledge", {
+                            {"procedure", instr.knowledge.procedure},
+                            {"precautions", instr.knowledge.precautions},
+                            {"estimated_hours", instr.knowledge.estimated_hours},
+                            {"historical_cases", instr.knowledge.historical_cases},
+                            {"required_parts", instr.knowledge.required_parts},
+                            {"title", instr.knowledge.title},
+                        }},
+                    };
+                    for (const auto& sp : instr.required_spares) {
+                        instr_json["required_spares"].push_back(json{
+                            {"part_id", sp.part_id}, {"name", sp.name}, {"spec", sp.spec},
+                            {"stock_quantity", sp.stock_quantity}, {"min_quantity", sp.min_quantity},
+                            {"unit_price", sp.unit_price}, {"location", sp.location}
+                        });
+                    }
+                    shared_state->add_ws_broadcast_message("work_instruction", instr_json);
+                });
+            }
+
             std::string diag_key = std::to_string(pump_id) + "_" + fault_type_name(result.fault_type) + "_" + severity_name(result.severity);
             auto diag_it = diag_counters.find(diag_key);
             if (diag_it != diag_counters.end()) {
@@ -420,7 +476,7 @@ int main(int argc, char** argv) {
         });
 
     predictor.start(config.prediction_interval_ms,
-        [&shared_state, &alarm_agent, &rul_gauges, &health_gauges](uint8_t pump_id, const PredictionResult& pred, const WorkOrder& order) {
+        [&shared_state, &alarm_agent, &rul_gauges, &health_gauges, &health_scorer](uint8_t pump_id, const PredictionResult& pred, const WorkOrder& order) {
             json pred_json = {
                 {"pump_id", pump_id},
                 {"rul_days", pred.rul_days},
@@ -439,6 +495,9 @@ int main(int argc, char** argv) {
             shared_state->add_ws_broadcast_message("prediction", pred_json);
 
             alarm_agent.on_prediction(pump_id, pred, order);
+
+            health_scorer.update_pump_data(pump_id, pred.health_index, pred.rul_days,
+                0, 0.0f, pred.vibration_trend, pred.temp_change_rate);
 
             auto rul_it = rul_gauges.find(pump_id);
             if (rul_it != rul_gauges.end()) {
@@ -464,6 +523,55 @@ int main(int argc, char** argv) {
         if (alert_it != alert_counters.end()) {
             alert_it->second->Increment();
         }
+    });
+
+    health_scorer.start(5000, [&shared_state](const std::vector<HealthScore>& ranking) {
+        json ranking_json = json::array();
+        for (const auto& s : ranking) {
+            ranking_json.push_back(json{
+                {"pump_id", s.pump_id}, {"overall_score", s.overall_score},
+                {"vibration_score", s.vibration_score}, {"temperature_score", s.temperature_score},
+                {"rul_score", s.rul_score}, {"fault_probability_score", s.fault_probability_score},
+                {"degradation_score", s.degradation_score}, {"rank", s.rank}
+            });
+        }
+        shared_state->add_ws_broadcast_message("health_ranking", ranking_json);
+    });
+
+    adaptive_thresholder.start(30000, [&shared_state](const AdaptiveThresholder::ThresholdUpdate& upd) {
+        json th_json = {
+            {"pump_id", upd.pump_id},
+            {"sensor_type", sensor_type_name(upd.sensor_type)},
+            {"location", upd.location},
+            {"warning_threshold", upd.warning_threshold},
+            {"danger_threshold", upd.danger_threshold},
+            {"anomaly_score", upd.anomaly_score},
+            {"baseline_mean", upd.baseline_mean},
+            {"sample_count", upd.sample_count},
+        };
+        shared_state->add_ws_broadcast_message("adaptive_threshold", th_json);
+    });
+
+    transient_analyzer.start(2000, [&shared_state](uint8_t pump_id, const TransientResult& result) {
+        json tr_json = {
+            {"pump_id", pump_id},
+            {"phase", result.phase},
+            {"start_rpm", result.start_rpm},
+            {"end_rpm", result.end_rpm},
+            {"duration_ms", result.duration_ms},
+            {"spectrogram_rows", result.spectrogram_rows},
+            {"spectrogram_cols", result.spectrogram_cols},
+            {"spectrogram_data", result.spectrogram_data},
+            {"critical_zones", json::array()},
+            {"timestamp_ms", result.timestamp_ms},
+        };
+        for (const auto& z : result.critical_zones) {
+            tr_json["critical_zones"].push_back(json{
+                {"rpm_low", z.rpm_low}, {"rpm_high", z.rpm_high},
+                {"peak_amplitude", z.peak_amplitude}, {"description", z.description}
+            });
+        }
+        shared_state->add_ws_broadcast_message("transient", tr_json);
     });
 
     std::mutex ch_batch_mutex;
@@ -505,6 +613,9 @@ int main(int argc, char** argv) {
             shared_state->update_reading(r);
             diagnoser.feed(r);
             predictor.feed(r);
+            adaptive_thresholder.feed(r);
+            transient_analyzer.feed(r);
+            health_scorer.feed_sensor_reading(r);
             sensor_readings_counter.Increment();
         }
         {
@@ -746,6 +857,10 @@ int main(int argc, char** argv) {
         ws->subscribe("diagnosis");
         ws->subscribe("prediction");
         ws->subscribe("alert");
+        ws->subscribe("health_ranking");
+        ws->subscribe("adaptive_threshold");
+        ws->subscribe("transient");
+        ws->subscribe("work_instruction");
     }).onOpen([&ws_connections, &ws_connections_mutex, &ws_conn_gauge](auto* ws) {
         auto conn_id = next_conn_id();
         ws->getUserData()->conn_id = conn_id;
@@ -778,6 +893,156 @@ int main(int argc, char** argv) {
     }).onUpgrade([](auto* res, auto* req, auto* context) {
         res->template upgrade<PerSocketData>({}, req->getHeader("sec-websocket-key"),
             req->getHeader("sec-websocket-protocol"), req->getHeader("sec-websocket-extensions"), context);
+    });
+
+    app.get("/api/health-ranking", [&health_scorer](auto* res, auto* req) {
+        try {
+            auto ranking_data = health_scorer.get_current_ranking();
+            json ranking = json::array();
+            for (const auto& hs : ranking_data) {
+                ranking.push_back(json{
+                    {"pump_id", hs.pump_id}, {"overall_score", hs.overall_score},
+                    {"vibration_score", hs.vibration_score}, {"temperature_score", hs.temperature_score},
+                    {"rul_score", hs.rul_score}, {"fault_probability_score", hs.fault_probability_score},
+                    {"degradation_score", hs.degradation_score}, {"rank", hs.rank}
+                });
+            }
+            res->writeHeader("Content-Type", "application/json")
+               ->writeHeader("Access-Control-Allow-Origin", "*")->end(ranking.dump());
+        } catch (const std::exception& e) {
+            res->writeStatus("500")->writeHeader("Content-Type", "application/json")
+               ->end(json{{"error", e.what()}}.dump());
+        }
+    });
+
+    app.get("/api/adaptive-thresholds", [&adaptive_thresholder](auto* res, auto* req) {
+        try {
+            auto thresholds = adaptive_thresholder.get_current_thresholds();
+            json result = json::array();
+            for (const auto& at : thresholds) {
+                result.push_back(json{
+                    {"pump_id", at.pump_id}, {"sensor_type", sensor_type_name(at.sensor_type)},
+                    {"location", at.location}, {"warning_threshold", at.warning_threshold},
+                    {"danger_threshold", at.danger_threshold}, {"baseline_mean", at.baseline_mean},
+                    {"baseline_std", at.baseline_std}, {"confidence", at.confidence},
+                    {"sample_count", at.sample_count}, {"computed_at_ms", at.computed_at_ms}
+                });
+            }
+            res->writeHeader("Content-Type", "application/json")
+               ->writeHeader("Access-Control-Allow-Origin", "*")->end(result.dump());
+        } catch (const std::exception& e) {
+            res->writeStatus("500")->writeHeader("Content-Type", "application/json")
+               ->end(json{{"error", e.what()}}.dump());
+        }
+    });
+
+    app.get("/api/pump/:id/transient", [&transient_analyzer](auto* res, auto* req) {
+        try {
+            int pump_id = std::stoi(std::string(req->getParameter("id")));
+            if (pump_id < 1 || pump_id > NUM_PUMPS) {
+                res->writeStatus("404")->end(json{{"error", "Invalid pump id"}}.dump());
+                return;
+            }
+            auto tr = transient_analyzer.get_latest_transient(static_cast<uint8_t>(pump_id));
+            json tr_json = {
+                {"pump_id", tr.pump_id}, {"phase", tr.phase},
+                {"start_rpm", tr.start_rpm}, {"end_rpm", tr.end_rpm},
+                {"duration_ms", tr.duration_ms}, {"timestamp_ms", tr.timestamp_ms},
+                {"spectrogram_rows", tr.spectrogram_rows}, {"spectrogram_cols", tr.spectrogram_cols},
+                {"spectrogram_data", tr.spectrogram_data}, {"critical_zones", json::array()},
+            };
+            for (const auto& z : tr.critical_zones) {
+                tr_json["critical_zones"].push_back(json{
+                    {"rpm_low", z.rpm_low}, {"rpm_high", z.rpm_high},
+                    {"peak_amplitude", z.peak_amplitude}, {"description", z.description}
+                });
+            }
+            res->writeHeader("Content-Type", "application/json")
+               ->writeHeader("Access-Control-Allow-Origin", "*")->end(tr_json.dump());
+        } catch (const std::exception& e) {
+            res->writeStatus("500")->end(json{{"error", e.what()}}.dump());
+        }
+    });
+
+    app.get("/api/spare-parts", [&knowledge_base](auto* res, auto* req) {
+        try {
+            std::string fault_type_str;
+            auto query = req->getQuery();
+            std::string qstr(query.data(), query.length());
+            auto eq = qstr.find("fault_type=");
+            uint8_t fault_type = 255;
+            if (eq != std::string::npos) {
+                auto amp = qstr.find('&', eq);
+                std::string ft_str = qstr.substr(eq + 11, amp == std::string::npos ? std::string::npos : amp - eq - 11);
+                fault_type = static_cast<uint8_t>(std::stoi(ft_str));
+            }
+
+            std::vector<SparePart> parts;
+            if (fault_type != 255) {
+                auto future_parts = knowledge_base.get_spare_parts_linker().query_spare_parts_async(fault_type);
+                parts = future_parts.get();
+            } else {
+                parts = knowledge_base.get_all_spares();
+            }
+
+            json result = json::array();
+            for (const auto& sp : parts) {
+                result.push_back(json{
+                    {"part_id", sp.part_id}, {"name", sp.name}, {"spec", sp.spec},
+                    {"stock_quantity", sp.stock_quantity}, {"min_quantity", sp.min_quantity},
+                    {"unit_price", sp.unit_price}, {"location", sp.location}
+                });
+            }
+            res->writeHeader("Content-Type", "application/json")
+               ->writeHeader("Access-Control-Allow-Origin", "*")->end(result.dump());
+        } catch (const std::exception& e) {
+            res->writeStatus("500")->writeHeader("Content-Type", "application/json")
+               ->end(json{{"error", e.what()}}.dump());
+        }
+    });
+
+    app.get("/api/multi-pump-compare", [&health_scorer](auto* res, auto* req) {
+        try {
+            auto& mpc = health_scorer.get_multi_pump_compare();
+            auto& pump_series = mpc.get_pump_series();
+            json result = json::object();
+            for (const auto& [pid, series] : pump_series) {
+                json vib_arr = json::array();
+                for (const auto& pt : series.vibration_history) {
+                    vib_arr.push_back(json{{"value", pt.value}, {"ts", pt.timestamp_ms}});
+                }
+                json temp_arr = json::array();
+                for (const auto& pt : series.temperature_history) {
+                    temp_arr.push_back(json{{"value", pt.value}, {"ts", pt.timestamp_ms}});
+                }
+                result[std::to_string(pid)] = {{"vibration", vib_arr}, {"temperature", temp_arr}};
+            }
+            json resp = {{"ntp_offset_ms", mpc.get_ntp_offset_ms()}, {"pumps", result}};
+            res->writeHeader("Content-Type", "application/json")
+               ->writeHeader("Access-Control-Allow-Origin", "*")->end(resp.dump());
+        } catch (const std::exception& e) {
+            res->writeStatus("500")->writeHeader("Content-Type", "application/json")
+               ->end(json{{"error", e.what()}}.dump());
+        }
+    });
+
+    app.get("/api/knowledge-base", [&knowledge_base](auto* res, auto* req) {
+        try {
+            auto entries = knowledge_base.get_all_knowledge();
+            json result = json::array();
+            for (const auto& ke : entries) {
+                result.push_back(json{
+                    {"entry_id", ke.entry_id}, {"fault_type", fault_type_name(ke.fault_type)},
+                    {"title", ke.title}, {"procedure", ke.procedure},
+                    {"precautions", ke.precautions}, {"estimated_hours", ke.estimated_hours},
+                    {"required_parts", ke.required_parts}, {"historical_cases", ke.historical_cases}
+                });
+            }
+            res->writeHeader("Content-Type", "application/json")
+               ->writeHeader("Access-Control-Allow-Origin", "*")->end(result.dump());
+        } catch (const std::exception& e) {
+            res->writeStatus("500")->end(json{{"error", e.what()}}.dump());
+        }
     });
 
     app.any("/*", [](auto* res, auto* req) {
@@ -815,6 +1080,9 @@ int main(int argc, char** argv) {
     diagnoser.stop();
     predictor.stop();
     alarm_agent.stop();
+    health_scorer.stop();
+    adaptive_thresholder.stop();
+    transient_analyzer.stop();
     shared_state->shutdown_ws();
 
     ch_thread.join();

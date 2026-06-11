@@ -50,7 +50,11 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 .pump-btn:hover{border-color:var(--accent)}
 .pump-btn.active{background:rgba(0,212,255,.15);border-color:var(--accent);color:var(--accent)}
 .right-panel{background:var(--panel);border-left:1px solid var(--border);overflow-y:auto;padding:12px}
-.panel-title{font-size:13px;font-weight:600;margin-bottom:10px;padding-bottom:6px;border-bottom:1px solid var(--border);color:var(--accent)}
+.panel-title{font-size:13px;font-weight:600;margin-bottom:10px;padding-bottom:6px;border-bottom:1px solid var(--border);color:var(--accent);cursor:pointer;display:flex;justify-content:space-between;align-items:center}
+.panel-title .toggle-icon{font-size:10px;transition:transform .2s}
+.panel-title.collapsed .toggle-icon{transform:rotate(-90deg)}
+.panel-content{overflow:hidden;transition:max-height .3s}
+.panel-content.collapsed{max-height:0!important}
 .diagnosis-card{background:#0f1729;border:1px solid var(--border);border-radius:6px;padding:10px;margin-bottom:8px}
 .diag-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
 .fault-badge{padding:2px 8px;border-radius:10px;font-size:11px;font-weight:500}
@@ -67,7 +71,7 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 .alert-ack-btn{font-size:10px;padding:2px 8px;border:1px solid var(--border);background:transparent;color:var(--text-dim);border-radius:3px;cursor:pointer;margin-top:4px}
 .alert-ack-btn:hover{border-color:var(--accent);color:var(--accent)}
 .maintenance-item{background:#0f1729;border-radius:6px;padding:8px;margin-bottom:6px;border-left:3px solid #818cf8}
-.sensor-detail-panel{position:fixed;right:-400px;top:48px;width:400px;height:calc(100vh - 48px);background:var(--panel);border-left:1px solid var(--border);z-index:100;transition:right .3s;padding:16px;overflow-y:auto}
+.sensor-detail-panel{position:fixed;right:-420px;top:48px;width:420px;height:calc(100vh - 48px);background:var(--panel);border-left:1px solid var(--border);z-index:100;transition:right .3s;padding:16px;overflow-y:auto}
 .sensor-detail-panel.open{right:320px}
 .sensor-detail-close{position:absolute;top:8px;right:8px;background:none;border:none;color:var(--text-dim);font-size:18px;cursor:pointer}
 .sensor-detail-close:hover{color:var(--text)}
@@ -77,6 +81,7 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 .chart-container{background:#0f1729;border-radius:6px;padding:8px;margin-bottom:12px}
 .chart-container h4{font-size:11px;color:var(--text-dim);margin-bottom:6px}
 canvas.chart{width:100%;height:150px}
+canvas.chart.tall{height:200px}
 .legend{display:flex;gap:12px;font-size:10px;margin-top:4px}
 .legend-item{display:flex;align-items:center;gap:4px}
 .legend-dot{width:8px;height:8px;border-radius:50%}
@@ -88,6 +93,46 @@ canvas.chart{width:100%;height:150px}
 @keyframes blink{0%,100%{opacity:1}50%{opacity:.3}}
 .blink{animation:blink 1s infinite}
 .section-sep{margin:12px 0;border-top:1px solid var(--border)}
+.ranking-item{display:flex;align-items:center;gap:8px;background:#0f1729;border-radius:6px;padding:8px;margin-bottom:6px}
+.ranking-rank{font-size:18px;font-weight:700;min-width:28px;text-align:center}
+.ranking-rank.r1{color:#fbbf24}
+.ranking-rank.r2{color:#94a3b8}
+.ranking-rank.r3{color:#cd7f32}
+.ranking-info{flex:1}
+.ranking-name{font-size:12px;font-weight:600}
+.ranking-scores{display:flex;gap:6px;font-size:10px;margin-top:4px}
+.ranking-score{display:flex;flex-direction:column;align-items:center;gap:2px}
+.ranking-score-label{color:var(--text-dim)}
+.ranking-score-val{font-weight:600}
+.threshold-item{background:#0f1729;border-radius:6px;padding:8px;margin-bottom:6px;font-size:11px}
+.threshold-item .th-header{display:flex;justify-content:space-between;margin-bottom:4px}
+.threshold-item .th-type{color:var(--accent);font-weight:500}
+.threshold-item .th-values{display:flex;gap:12px;color:var(--text-dim)}
+.threshold-item .th-warn{color:var(--warn)}
+.threshold-item .th-danger{color:var(--danger)}
+.spare-part-item{background:#0f1729;border-radius:6px;padding:8px;margin-bottom:6px;font-size:11px;border-left:3px solid var(--success)}
+.spare-part-item.low-stock{border-left-color:var(--danger)}
+.kb-item{background:#0f1729;border-radius:6px;padding:10px;margin-bottom:8px;font-size:11px;border:1px solid var(--border)}
+.kb-item h5{color:var(--accent);margin-bottom:6px;font-size:12px}
+.kb-item .kb-procedure{white-space:pre-line;color:var(--text-dim);max-height:120px;overflow-y:auto;font-size:10px;line-height:1.5}
+.kb-item .kb-precautions{white-space:pre-line;color:var(--warn);max-height:80px;overflow-y:auto;font-size:10px;margin-top:6px;line-height:1.5}
+.kb-item .kb-cases{font-size:10px;color:var(--text-dim);margin-top:6px}
+.kb-item .kb-cases div{margin-bottom:2px}
+.critical-zone{background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.3);border-radius:6px;padding:8px;margin-bottom:6px;font-size:11px}
+.critical-zone .cz-title{color:var(--danger);font-weight:600;margin-bottom:4px}
+.critical-zone .cz-desc{color:var(--text-dim)}
+.tab-btns{display:flex;gap:4px;margin-bottom:8px}
+.tab-btn{flex:1;padding:4px 8px;border:1px solid var(--border);background:transparent;color:var(--text-dim);border-radius:4px;cursor:pointer;font-size:10px;transition:all .2s}
+.tab-btn:hover{border-color:var(--accent)}
+.tab-btn.active{background:rgba(0,212,255,.15);border-color:var(--accent);color:var(--accent)}
+.work-instr-item{background:#0f1729;border-radius:6px;padding:10px;margin-bottom:8px;border-left:3px solid #a78bfa;font-size:11px}
+.work-instr-item .wi-header{display:flex;justify-content:space-between;margin-bottom:4px}
+.work-instr-item .wi-id{color:#a78bfa;font-weight:500}
+.work-instr-item .wi-priority{padding:1px 6px;border-radius:8px;font-size:10px}
+.work-instr-item .wi-priority.p1{background:rgba(239,68,68,.2);color:var(--danger)}
+.work-instr-item .wi-priority.p2{background:rgba(245,158,11,.2);color:var(--warn)}
+.work-instr-item .wi-priority.p3{background:rgba(0,212,255,.2);color:var(--accent)}
+.work-instr-item .wi-priority.p4{background:rgba(16,185,129,.2);color:var(--success)}
 </style>
 </head>
 <body>
@@ -105,17 +150,51 @@ canvas.chart{width:100%;height:150px}
         <div id="three-container"></div>
     </div>
     <div class="right-panel">
-        <div class="panel-title">故障诊断</div>
-        <div id="diagnosis-panel"></div>
+        <div class="panel-title" data-target="diagnosis-content">故障诊断 <span class="toggle-icon">▼</span></div>
+        <div class="panel-content" id="diagnosis-content"><div id="diagnosis-panel"></div></div>
+
         <div class="section-sep"></div>
-        <div class="panel-title">退化趋势预测</div>
-        <div id="prediction-panel"></div>
+        <div class="panel-title" data-target="ranking-content">健康排行 <span class="toggle-icon">▼</span></div>
+        <div class="panel-content" id="ranking-content">
+            <canvas class="chart" id="radar-chart" style="width:100%;height:180px"></canvas>
+            <div id="ranking-list"></div>
+        </div>
+
         <div class="section-sep"></div>
-        <div class="panel-title">实时告警</div>
-        <div class="alert-list" id="alert-panel"></div>
+        <div class="panel-title" data-target="prediction-content">退化趋势预测 <span class="toggle-icon">▼</span></div>
+        <div class="panel-content" id="prediction-content"><div id="prediction-panel"></div></div>
+
         <div class="section-sep"></div>
-        <div class="panel-title">维修工单</div>
-        <div id="maintenance-panel"></div>
+        <div class="panel-title" data-target="threshold-content">自适应阈值 <span class="toggle-icon">▼</span></div>
+        <div class="panel-content" id="threshold-content"><div id="threshold-panel"></div></div>
+
+        <div class="section-sep"></div>
+        <div class="panel-title" data-target="transient-content">瞬态分析 <span class="toggle-icon">▼</span></div>
+        <div class="panel-content" id="transient-content">
+            <div id="transient-panel"></div>
+            <canvas class="chart tall" id="waterfall-chart"></canvas>
+        </div>
+
+        <div class="section-sep"></div>
+        <div class="panel-title" data-target="alert-content">实时告警 <span class="toggle-icon">▼</span></div>
+        <div class="panel-content" id="alert-content"><div class="alert-list" id="alert-panel"></div></div>
+
+        <div class="section-sep"></div>
+        <div class="panel-title" data-target="knowledge-content">备件与维修知识库 <span class="toggle-icon">▼</span></div>
+        <div class="panel-content" id="knowledge-content">
+            <div class="tab-btns" id="kb-tabs">
+                <button class="tab-btn active" data-tab="spares">备件库存</button>
+                <button class="tab-btn" data-tab="procedures">维修流程</button>
+                <button class="tab-btn" data-tab="instructions">作业指导</button>
+            </div>
+            <div id="spares-panel"></div>
+            <div id="procedures-panel" style="display:none"></div>
+            <div id="instructions-panel" style="display:none"></div>
+        </div>
+
+        <div class="section-sep"></div>
+        <div class="panel-title" data-target="maintenance-content">维修工单 <span class="toggle-icon">▼</span></div>
+        <div class="panel-content" id="maintenance-content"><div id="maintenance-panel"></div></div>
     </div>
 </div>
 <div class="sensor-detail-panel" id="sensor-detail">

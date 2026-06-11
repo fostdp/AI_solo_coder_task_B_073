@@ -77,6 +77,84 @@ struct PumpStatus {
     int64_t last_update_ms;
 };
 
+struct HealthScore {
+    uint8_t pump_id;
+    float overall_score;
+    float vibration_score;
+    float temperature_score;
+    float rul_score;
+    float fault_probability_score;
+    float degradation_score;
+    int rank;
+};
+
+struct AdaptiveThreshold {
+    uint8_t pump_id;
+    uint8_t sensor_type;
+    std::string location;
+    float warning_threshold;
+    float danger_threshold;
+    float baseline_mean;
+    float baseline_std;
+    float confidence;
+    int sample_count;
+    int64_t computed_at_ms;
+};
+
+struct CriticalSpeedZone {
+    float rpm_low;
+    float rpm_high;
+    float peak_amplitude;
+    std::string description;
+};
+
+struct TransientResult {
+    uint8_t pump_id;
+    std::string phase;
+    float start_rpm;
+    float end_rpm;
+    float duration_ms;
+    std::vector<float> spectrogram_data;
+    int spectrogram_rows;
+    int spectrogram_cols;
+    std::vector<CriticalSpeedZone> critical_zones;
+    int64_t timestamp_ms;
+};
+
+struct SparePart {
+    std::string part_id;
+    std::string name;
+    std::string spec;
+    int stock_quantity;
+    int min_quantity;
+    float unit_price;
+    std::string location;
+    std::vector<uint8_t> applicable_fault_types;
+};
+
+struct KnowledgeEntry {
+    std::string entry_id;
+    uint8_t fault_type;
+    std::string title;
+    std::string procedure;
+    std::string precautions;
+    int estimated_hours;
+    std::vector<std::string> required_parts;
+    std::vector<std::string> historical_cases;
+};
+
+struct WorkInstruction {
+    std::string instruction_id;
+    uint8_t pump_id;
+    uint8_t fault_type;
+    float confidence;
+    std::string fault_description;
+    std::vector<SparePart> required_spares;
+    KnowledgeEntry knowledge;
+    std::string generated_at;
+    int priority;
+};
+
 static inline std::string sensor_type_name(uint8_t type) {
     switch (type) {
         case 1: return "vibration";

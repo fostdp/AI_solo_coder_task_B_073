@@ -55,6 +55,12 @@ set(SOURCE_FILES
     backend/src/alarm_agent.cpp
     backend/src/clickhouse_writer.cpp
     backend/src/ws_broadcast.cpp
+    backend/src/health_scorer.cpp
+    backend/src/adaptive_thresholder.cpp
+    backend/src/transient_analyzer.cpp
+    backend/src/knowledge_base.cpp
+    backend/src/multi_pump_compare.cpp
+    backend/src/spare_parts_linker.cpp
 )
 
 add_executable(pump_server ${SOURCE_FILES})
@@ -77,3 +83,45 @@ endif()
 
 file(COPY ${CMAKE_SOURCE_DIR}/backend/config/model_config.json
      DESTINATION ${CMAKE_BINARY_DIR}/config)
+
+set(TEST_SOURCE_FILES
+    tests/test_main.cpp
+    tests/test_health_scorer.cpp
+    tests/test_adaptive_thresholder.cpp
+    tests/test_transient_analyzer.cpp
+    tests/test_knowledge_base.cpp
+    tests/test_multi_pump_compare.cpp
+    tests/test_spare_parts_linker.cpp
+    backend/src/health_scorer.cpp
+    backend/src/adaptive_thresholder.cpp
+    backend/src/transient_analyzer.cpp
+    backend/src/knowledge_base.cpp
+    backend/src/multi_pump_compare.cpp
+    backend/src/spare_parts_linker.cpp
+)
+
+set(TEST_INCLUDE_DIRS
+    ${CMAKE_SOURCE_DIR}/backend/include
+    ${CMAKE_SOURCE_DIR}/tests
+    ${NLOHMANN_DIR}/include
+)
+
+add_executable(pump_tests ${TEST_SOURCE_FILES})
+
+target_include_directories(pump_tests PRIVATE ${TEST_INCLUDE_DIRS})
+
+target_link_libraries(pump_tests PRIVATE
+    Threads::Threads
+    spdlog::spdlog
+)
+
+if(WIN32)
+    target_link_libraries(pump_tests PRIVATE ws2_32)
+endif()
+
+if(UNIX)
+    target_link_libraries(pump_tests PRIVATE ssl crypto)
+endif()
+
+enable_testing()
+add_test(NAME pump_tests COMMAND pump_tests)
